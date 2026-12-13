@@ -1,0 +1,497 @@
+import os
+import shutil
+from pathlib import Path
+from flask import Flask, jsonify, request, send_from_directory
+from PIL import Image
+
+from image_ops import (
+    compute_adjusted_image,
+    compute_color_swap_image,
+    compute_transferred_image,
+    extract_palette,
+    image_to_data_url,
+)
+
+app = Flask(__name__, static_folder="static", static_url_path="/static")
+
+# Base directory for texture files.
+# Update this path to point directly to your game's textures folder if needed.
+TEXTURES_DIR = Path(__file__).parent / "textures"
+TEXTURES_DIR.mkdir(exist_ok=True)
+
+
+def sanitize_png_name(raw_name: str, fallback: str) -> str:
+    """Normalize a file name and ensure it ends with .png."""
+    cleaned = Path((raw_name or "").strip()).name
+    if not cleaned:
+        cleaned = fallback
+    if not cleaned.lower().endswith(".png"):
+        cleaned += ".png"
+    return cleaned
+
+
+def resolve_category_dir(category: str) -> Path:
+    """Resolve a category string into a safe directory under TEXTURES_DIR."""
+    clean_cat = (category or "").strip().replace("\\", "/").strip("/")
+    if not clean_cat or clean_cat.lower() == "root":
+        target = TEXTURES_DIR
+    else:
+        target = TEXTURES_DIR / clean_cat
+
+    resolved_root = TEXTURES_DIR.resolve()
+    resolved_target = target.resolve()
+    if resolved_target != resolved_root and resolved_root not in resolved_target.parents:
+        raise ValueError("Invalid category path")
+
+    return resolved_target
+
+
+def resolve_texture_path(rel_path: str) -> Path:
+    """Resolve a relative texture path safely inside TEXTURES_DIR."""
+    clean_rel = (rel_path or "").strip().replace("\\", "/").lstrip("/")
+    if not clean_rel:
+        raise ValueError("Texture path is required")
+
+    resolved_root = TEXTURES_DIR.resolve()
+    resolved_target = (TEXTURES_DIR / clean_rel).resolve()
+    if resolved_root not in resolved_target.parents:
+        raise ValueError("Invalid texture path")
+
+    return resolved_target
+
+
+def save_edited_image(
+    base_full: Path,
+    img: Image.Image,
+    save_as_new: bool,
+    custom_name: str,
+    default_suffix: str,
+) -> str:
+    """Save a modified texture either as a new copy or overwriting the original."""
+    if save_as_new:
+        default_copy_name = f"{base_full.stem}_{default_suffix}.png"
+        final_name = sanitize_png_name(custom_name, default_copy_name)
+        out_full = (base_full.parent / final_name).resolve()
+        resolved_root = TEXTURES_DIR.resolve()
+        if resolved_root not in out_full.parents:
+            raise ValueError("Invalid output path")
+    else:
+        out_full = base_full
+
+    img.save(out_full)
+    return str(out_full.relative_to(TEXTURES_DIR.resolve())).replace("\\", "/")
+
+
+def parse_adjustment_params(data: dict) -> tuple[float, float, float, float]:
+    """Parse and clamp hue, saturation, brightness, and contrast values."""
+    try:
+        hue = float(data.get("hue", 0.0))
+        saturation = float(data.get("saturation", 1.0))
+        brightness = float(data.get("brightness", 1.0))
+        contrast = float(data.get("contrast", 1.0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Adjustment parameters must be numbers") from exc
+
+    hue = max(-180.0, min(180.0, hue))
+    saturation = max(0.0, min(2.0, saturation))
+    brightness = max(0.0, min(2.0, brightness))
+    contrast = max(0.0, min(2.0, contrast))
+    return hue, saturation, brightness, contrast
+
+
+@app.route("/")
+def index():
+    return send_from_directory("static", "index.html")
+
+
+@app.route("/textures/<path:filename>")
+def serve_texture(filename):
+    return send_from_directory(TEXTURES_DIR, filename)
+
+
+@app.route("/api/textures", methods=["GET"])
+def list_textures():
+    """List all PNG textures and their relative category folders."""
+    items = []
+    categories = set()
+    TEXTURES_DIR.mkdir(exist_ok=True)
+
+    for root, _, files in os.walk(TEXTURES_DIR):
+        rel_root = Path(root).relative_to(TEXTURES_DIR)
+        category = str(rel_root).replace("\\", "/") if str(rel_root) != "." else "root"
+        categories.add(category)
+
+        for file in sorted(files):
+            if file.lower().endswith(".png"):
+                rel_path = (rel_root / file) if str(rel_root) != "." else Path(file)
+                rel_path_str = str(rel_path).replace("\\", "/")
+                full_path = Path(root) / file
+
+                try:
+                    with Image.open(full_path) as img:
+                        width, height = img.size
+                except Exception:
+                    width, height = 0, 0
+
+                is_animated = width > 0 and height > width and (height % width == 0)
+                frame_count = (height // width) if is_animated else 1
+
+                items.append({
+                    "name": file,
+                    "path": rel_path_str,
+                    "category": category,
+                    "width": width,
+                    "height": height,
+                    "is_animated": is_animated,
+                    "frame_size": width if width > 0 else 16,
+                    "frame_count": frame_count,
+                })
+
+    return jsonify({
+        "textures": items,
+        "categories": sorted(categories),
+    })
+
+
+@app.route("/api/inspect", methods=["GET"])
+def inspect_texture():
+    """Return the color palette of a texture sorted by pixel frequency."""
+    rel_path = request.args.get("path", "")
+    try:
+        full_path = resolve_texture_path(rel_path)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "File not found"}), 404
+
+    palette = extract_palette(full_path)
+    return jsonify({"palette": palette})
+
+
+@app.route("/api/organize", methods=["POST"])
+def organize_texture():
+    """Rename or move a texture into a target category subfolder."""
+    data = request.json or {}
+    old_rel = data.get("path", "")
+    new_name = (data.get("new_name") or "").strip()
+    new_category = (data.get("new_category") or "").strip()
+
+    if not new_name:
+        return jsonify({"error": "File name is required"}), 400
+
+    try:
+        old_full = resolve_texture_path(old_rel)
+        target_dir = resolve_category_dir(new_category)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not old_full.is_file():
+        return jsonify({"error": "Source file not found"}), 404
+
+    new_name = sanitize_png_name(new_name, old_full.name)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    new_full = (target_dir / new_name).resolve()
+
+    if old_full != new_full and new_full.exists():
+        return jsonify({"error": "A file with that name already exists in this category"}), 400
+
+    shutil.move(str(old_full), str(new_full))
+    new_rel = str(new_full.relative_to(TEXTURES_DIR.resolve())).replace("\\", "/")
+
+    return jsonify({"success": True, "new_path": new_rel})
+
+
+@app.route("/api/batch-organize", methods=["POST"])
+def batch_organize():
+    """Move multiple textures at once into a target category subfolder."""
+    data = request.json or {}
+    paths = data.get("paths") or []
+    new_category = (data.get("new_category") or "").strip()
+
+    if not isinstance(paths, list) or len(paths) == 0:
+        return jsonify({"error": "No textures selected"}), 400
+
+    try:
+        target_dir = resolve_category_dir(new_category)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = TEXTURES_DIR.resolve()
+
+    moved = []
+    errors = []
+
+    for rel_path in paths:
+        try:
+            old_full = resolve_texture_path(rel_path)
+        except ValueError:
+            errors.append(f"{rel_path}: invalid path")
+            continue
+
+        if not old_full.is_file():
+            errors.append(f"{rel_path}: not found")
+            continue
+
+        new_full = (target_dir / old_full.name).resolve()
+        if old_full == new_full:
+            moved.append(str(new_full.relative_to(resolved_root)).replace("\\", "/"))
+            continue
+
+        if new_full.exists():
+            errors.append(f"{old_full.name}: already exists in target folder")
+            continue
+
+        shutil.move(str(old_full), str(new_full))
+        moved.append(str(new_full.relative_to(resolved_root)).replace("\\", "/"))
+
+    return jsonify({
+        "success": len(errors) == 0,
+        "moved": moved,
+        "errors": errors,
+    })
+
+
+@app.route("/api/delete", methods=["POST"])
+def delete_texture():
+    """Delete a single texture file from disk."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    full_path.unlink()
+    return jsonify({"success": True, "deleted": rel_path})
+
+
+@app.route("/api/batch-delete", methods=["POST"])
+def batch_delete():
+    """Delete multiple texture files from disk."""
+    data = request.json or {}
+    paths = data.get("paths") or []
+
+    if not isinstance(paths, list) or len(paths) == 0:
+        return jsonify({"error": "No textures selected"}), 400
+
+    deleted = []
+    errors = []
+
+    for rel_path in paths:
+        try:
+            full_path = resolve_texture_path(rel_path)
+        except ValueError:
+            errors.append(f"{rel_path}: invalid path")
+            continue
+
+        if not full_path.is_file():
+            errors.append(f"{rel_path}: not found")
+            continue
+
+        try:
+            full_path.unlink()
+            deleted.append(rel_path)
+        except OSError as exc:
+            errors.append(f"{rel_path}: {exc}")
+
+    return jsonify({
+        "success": len(errors) == 0,
+        "deleted": deleted,
+        "errors": errors,
+    })
+
+
+@app.route("/api/preview-transfer", methods=["POST"])
+def preview_transfer():
+    """Return a base64 PNG preview of color transfer without saving to disk."""
+    data = request.json or {}
+    base_rel = data.get("base_path", "")
+    palette_rel = data.get("palette_path", "")
+
+    try:
+        base_full = resolve_texture_path(base_rel)
+        palette_full = resolve_texture_path(palette_rel)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not base_full.is_file() or not palette_full.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    try:
+        result_img, stats = compute_transferred_image(base_full, palette_full)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({
+        "preview_data_url": image_to_data_url(result_img),
+        "stats": stats,
+    })
+
+
+@app.route("/api/transfer-colors", methods=["POST"])
+def transfer_colors():
+    """Apply luminance-mapped colors from a donor texture onto a base texture."""
+    data = request.json or {}
+    base_rel = data.get("base_path", "")
+    palette_rel = data.get("palette_path", "")
+    save_as_new = bool(data.get("save_as_new", True))
+    custom_name = (data.get("custom_name") or "").strip()
+
+    try:
+        base_full = resolve_texture_path(base_rel)
+        palette_full = resolve_texture_path(palette_rel)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not base_full.is_file() or not palette_full.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    try:
+        result_img, stats = compute_transferred_image(base_full, palette_full)
+        out_rel = save_edited_image(
+            base_full,
+            result_img,
+            save_as_new,
+            custom_name,
+            palette_full.stem,
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({"success": True, "new_path": out_rel, "stats": stats})
+
+
+@app.route("/api/preview-swap", methods=["POST"])
+def preview_swap():
+    """Return a base64 PNG preview of swapping a single palette color."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+    source_color = data.get("source_color", "")
+    target_color = data.get("target_color", "")
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    try:
+        result_img, replaced_pixels = compute_color_swap_image(
+            full_path, source_color, target_color
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({
+        "preview_data_url": image_to_data_url(result_img),
+        "replaced_pixels": replaced_pixels,
+    })
+
+
+@app.route("/api/swap-color", methods=["POST"])
+def swap_color():
+    """Replace a single palette color and save as a copy or overwrite."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+    source_color = data.get("source_color", "")
+    target_color = data.get("target_color", "")
+    save_as_new = bool(data.get("save_as_new", True))
+    custom_name = (data.get("custom_name") or "").strip()
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    try:
+        result_img, replaced_pixels = compute_color_swap_image(
+            full_path, source_color, target_color
+        )
+        out_rel = save_edited_image(
+            full_path, result_img, save_as_new, custom_name, "swap"
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({
+        "success": True,
+        "new_path": out_rel,
+        "replaced_pixels": replaced_pixels,
+    })
+
+
+@app.route("/api/preview-adjust", methods=["POST"])
+def preview_adjust():
+    """Return a base64 PNG preview of hue/saturation/brightness/contrast edits."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        hue, saturation, brightness, contrast = parse_adjustment_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    result_img = compute_adjusted_image(
+        full_path,
+        hue_shift=hue,
+        saturation=saturation,
+        brightness=brightness,
+        contrast=contrast,
+    )
+    return jsonify({
+        "preview_data_url": image_to_data_url(result_img),
+    })
+
+
+@app.route("/api/adjust-color", methods=["POST"])
+def adjust_color():
+    """Apply hue/saturation/brightness/contrast edits and save to disk."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+    save_as_new = bool(data.get("save_as_new", True))
+    custom_name = (data.get("custom_name") or "").strip()
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        hue, saturation, brightness, contrast = parse_adjustment_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    try:
+        result_img = compute_adjusted_image(
+            full_path,
+            hue_shift=hue,
+            saturation=saturation,
+            brightness=brightness,
+            contrast=contrast,
+        )
+        out_rel = save_edited_image(
+            full_path, result_img, save_as_new, custom_name, "adj"
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({"success": True, "new_path": out_rel})
+
+
+if __name__ == "__main__":
+    print(f"VoxelTextureTools running! Textures directory: {TEXTURES_DIR}")
+    app.run(debug=True, port=5000)

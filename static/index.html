@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>VoxelTextureTools — Texture Studio</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+
+<header>
+  <div class="brand">VoxelTextureTools</div>
+  <div class="controls">
+    <input type="text" id="searchInput" placeholder="Search texture by name..." style="flex: 1;">
+
+    <div class="multi-filter" id="categoryFilterBox">
+      <button type="button" class="secondary" id="categoryFilterBtn">
+        Categories (All)
+      </button>
+      <div class="multi-dropdown" id="categoryDropdown"></div>
+    </div>
+
+    <button
+      type="button"
+      class="secondary active-toggle"
+      id="groupPrefixBtn"
+      title="Toggle grouping textures by first filename prefix"
+    >
+      Group: Prefix
+    </button>
+
+    <button type="button" class="secondary" id="multiSelectBtn">
+      Multi-Select
+    </button>
+
+    <div class="zoom-group" title="Grid zoom">
+      <button type="button" id="zoomOutBtn">-</button>
+      <span class="zoom-label" id="zoomLabel">88px</span>
+      <button type="button" id="zoomInBtn">+</button>
+    </div>
+
+    <button type="button" class="secondary" id="refreshBtn">Refresh</button>
+  </div>
+</header>
+
+<main>
+  <div class="grid-wrapper">
+    <div class="banner picking-banner" id="pickingBanner">
+      <span>Click any texture in the grid to pull its color palette for comparison and transfer.</span>
+      <button type="button" class="secondary" id="cancelPickingBtn">Cancel</button>
+    </div>
+    <div class="banner multi-banner" id="multiBanner">
+      <span id="multiBannerText">Multi-select active: 0 selected. Click cards or checkboxes to select.</span>
+      <div class="inline-row">
+        <button type="button" class="secondary" id="clearMultiBtn">Clear Selection</button>
+        <button type="button" class="secondary" id="exitMultiBtn">Exit Multi-Select</button>
+      </div>
+    </div>
+    <div class="grid-container" id="textureGrid"></div>
+  </div>
+
+  <aside id="inspectorPanel">
+    <div class="empty-state">Select a texture from the grid to inspect, organize, animate, edit colors, or delete.</div>
+  </aside>
+</main>
+
+</body>
+</html>

@@ -1,0 +1,1543 @@
+const STORAGE_KEY = 'voxeltools_state_v1';
+
+let allTextures = [];
+let allCategories = [];
+let selectedCategories = new Set();
+let allSelected = true;
+let groupByPrefix = true;
+
+let selectedTexture = null;
+let donorTexture = null;
+let isPickingDonor = false;
+let currentPreviewUrl = null;
+
+let multiSelectMode = false;
+let multiSelectedPaths = new Set();
+
+// Per-texture tools state (reset when changing selectedTexture)
+let swapSourceColor = null;
+let swapTargetColor = '#ffffff';
+let swapDebounceTimer = null;
+
+let adjState = { hue: 0, saturation: 100, brightness: 100, contrast: 100 };
+let adjDebounceTimer = null;
+
+const inspectCache = new Map();
+const imageCache = new Map();
+const textureVersions = new Map();
+const visibleAnimatedCards = new Set();
+
+let zoomSize = 88;
+let animTimer = null;
+let animFrameIndex = 0;
+let animPlaying = true;
+let animFps = 8;
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getTextureUrl(path) {
+  const version = textureVersions.get(path) || 0;
+  const encodedPath = path
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  return version ? `/textures/${encodedPath}?v=${version}` : `/textures/${encodedPath}`;
+}
+
+function invalidateTextureCache(path, bumpVersion = false) {
+  inspectCache.delete(path);
+  imageCache.delete(path);
+  if (bumpVersion) {
+    textureVersions.set(path, (textureVersions.get(path) || 0) + 1);
+  }
+}
+
+function resetEditToolsState() {
+  swapSourceColor = null;
+  swapTargetColor = '#ffffff';
+  adjState = { hue: 0, saturation: 100, brightness: 100, contrast: 100 };
+  if (swapDebounceTimer) {
+    clearTimeout(swapDebounceTimer);
+    swapDebounceTimer = null;
+  }
+  if (adjDebounceTimer) {
+    clearTimeout(adjDebounceTimer);
+    adjDebounceTimer = null;
+  }
+}
+
+function loadSavedState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function saveState() {
+  try {
+    const payload = {
+      search: document.getElementById('searchInput').value || '',
+      allSelected,
+      selectedCategories: Array.from(selectedCategories),
+      zoomSize,
+      groupByPrefix,
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function updateGroupPrefixButton() {
+  const btn = document.getElementById('groupPrefixBtn');
+  if (!btn) return;
+  btn.textContent = groupByPrefix ? 'Group: Prefix' : 'Group: Flat';
+  btn.classList.toggle('active-toggle', groupByPrefix);
+}
+
+function togglePrefixGrouping() {
+  groupByPrefix = !groupByPrefix;
+  updateGroupPrefixButton();
+  saveState();
+  rebuildGrid();
+}
+
+const savedState = loadSavedState();
+if (savedState) {
+  if (typeof savedState.search === 'string') {
+    document.getElementById('searchInput').value = savedState.search;
+  }
+  if (typeof savedState.zoomSize === 'number') {
+    zoomSize = Math.max(56, Math.min(168, savedState.zoomSize));
+    document.documentElement.style.setProperty('--card-size', `${zoomSize}px`);
+    document.getElementById('zoomLabel').textContent = `${zoomSize}px`;
+  }
+  allSelected = savedState.allSelected !== false;
+  if (Array.isArray(savedState.selectedCategories)) {
+    selectedCategories = new Set(savedState.selectedCategories);
+  }
+  if (typeof savedState.groupByPrefix === 'boolean') {
+    groupByPrefix = savedState.groupByPrefix;
+  }
+}
+updateGroupPrefixButton();
+
+const gridObserver = new IntersectionObserver((entries) => {
+  entries.forEach((entry) => {
+    const card = entry.target;
+    if (entry.isIntersecting) {
+      visibleAnimatedCards.add(card);
+    } else {
+      visibleAnimatedCards.delete(card);
+    }
+  });
+}, {
+  root: document.getElementById('textureGrid'),
+  rootMargin: '80px',
+  threshold: 0.01,
+});
+
+setInterval(() => {
+  visibleAnimatedCards.forEach((card) => {
+    if (!card.isConnected || !card._animState) {
+      visibleAnimatedCards.delete(card);
+      return;
+    }
+    const st = card._animState;
+    st.frame = (st.frame + 1) % st.totalFrames;
+    st.draw();
+  });
+}, 125);
+
+function loadCachedImage(path) {
+  if (imageCache.has(path)) {
+    return Promise.resolve(imageCache.get(path));
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      imageCache.set(path, img);
+      resolve(img);
+    };
+    img.onerror = () => resolve(null);
+    img.src = getTextureUrl(path);
+  });
+}
+
+function adjustZoom(delta) {
+  zoomSize = Math.max(56, Math.min(168, zoomSize + delta));
+  document.documentElement.style.setProperty('--card-size', `${zoomSize}px`);
+  document.getElementById('zoomLabel').textContent = `${zoomSize}px`;
+  saveState();
+}
+
+function toggleCategoryDropdown(event) {
+  event.stopPropagation();
+  document.getElementById('categoryDropdown').classList.toggle('open');
+}
+
+document.addEventListener('click', (event) => {
+  const box = document.getElementById('categoryFilterBox');
+  if (box && !box.contains(event.target)) {
+    document.getElementById('categoryDropdown').classList.remove('open');
+  }
+});
+
+function renderCategoryDropdown() {
+  const dropdown = document.getElementById('categoryDropdown');
+  const allChecked = allSelected || selectedCategories.size === allCategories.length;
+
+  let html = `
+    <label class="check-item">
+      <input type="checkbox" id="catAllCheckbox" ${allChecked ? 'checked' : ''}>
+      <strong>All categories</strong>
+    </label>
+    <div class="check-divider"></div>
+  `;
+
+  allCategories.forEach((category) => {
+    const checked = allChecked || selectedCategories.has(category);
+    const safeCat = escapeHtml(category);
+    html += `
+      <label class="check-item">
+        <input type="checkbox" class="cat-item-checkbox" value="${safeCat}" ${checked ? 'checked' : ''}>
+        <span>${safeCat}</span>
+      </label>
+    `;
+  });
+
+  dropdown.innerHTML = html;
+
+  const allCb = document.getElementById('catAllCheckbox');
+  const itemCbs = Array.from(dropdown.querySelectorAll('.cat-item-checkbox'));
+
+  allCb.addEventListener('change', () => {
+    if (allCb.checked) {
+      allSelected = true;
+      selectedCategories = new Set(allCategories);
+      itemCbs.forEach((cb) => { cb.checked = true; });
+    } else {
+      allSelected = false;
+      selectedCategories.clear();
+      itemCbs.forEach((cb) => { cb.checked = false; });
+    }
+    updateCategoryButtonLabel();
+    saveState();
+    rebuildGrid();
+  });
+
+  itemCbs.forEach((cb) => {
+    cb.addEventListener('change', () => {
+      if (allSelected) {
+        allSelected = false;
+        selectedCategories = new Set(allCategories);
+      }
+      if (cb.checked) {
+        selectedCategories.add(cb.value);
+      } else {
+        selectedCategories.delete(cb.value);
+      }
+
+      if (selectedCategories.size === allCategories.length) {
+        allSelected = true;
+        allCb.checked = true;
+      } else {
+        allSelected = false;
+        allCb.checked = false;
+      }
+      updateCategoryButtonLabel();
+      saveState();
+      rebuildGrid();
+    });
+  });
+
+  updateCategoryButtonLabel();
+}
+
+function updateCategoryButtonLabel() {
+  const btn = document.getElementById('categoryFilterBtn');
+  if (allSelected || selectedCategories.size === allCategories.length) {
+    btn.textContent = 'Categories (All)';
+  } else if (selectedCategories.size === 0) {
+    btn.textContent = 'Categories (None)';
+  } else {
+    btn.textContent = `Categories (${selectedCategories.size})`;
+  }
+}
+
+function toggleMultiSelectMode(forceState) {
+  multiSelectMode = typeof forceState === 'boolean' ? forceState : !multiSelectMode;
+  const btn = document.getElementById('multiSelectBtn');
+  btn.classList.toggle('active-multi', multiSelectMode);
+  document.getElementById('multiBanner').classList.toggle('visible', multiSelectMode);
+
+  if (multiSelectMode && selectedTexture && multiSelectedPaths.size === 0) {
+    multiSelectedPaths.add(selectedTexture.path);
+  }
+
+  updateMultiBanner();
+  rebuildGrid();
+  renderInspector();
+}
+
+function clearMultiSelection() {
+  multiSelectedPaths.clear();
+  updateMultiBanner();
+  syncCardSelectionClasses();
+  renderInspector();
+}
+
+function toggleTextureInMulti(path) {
+  if (multiSelectedPaths.has(path)) {
+    multiSelectedPaths.delete(path);
+  } else {
+    multiSelectedPaths.add(path);
+  }
+  updateMultiBanner();
+  syncCardSelectionClasses();
+  renderInspector();
+}
+
+function updateMultiBanner() {
+  const el = document.getElementById('multiBannerText');
+  if (el) {
+    el.textContent = `Multi-select active: ${multiSelectedPaths.size} selected. Click cards or checkboxes to select.`;
+  }
+}
+
+function setPickingDonor(active) {
+  isPickingDonor = active;
+  document.getElementById('pickingBanner').classList.toggle('visible', active);
+  const btn = document.getElementById('pickDonorBtn');
+  if (btn) {
+    btn.classList.toggle('active-mode', active);
+    btn.textContent = active ? 'Picking...' : 'Pick from Grid';
+  }
+}
+
+function clearDonorTexture() {
+  donorTexture = null;
+  currentPreviewUrl = null;
+  setPickingDonor(false);
+  syncCardSelectionClasses();
+
+  const selectEl = document.getElementById('donorSelect');
+  const labelEl = document.getElementById('donorPathLabel');
+  const compareEl = document.getElementById('compareContainer');
+
+  if (selectEl) selectEl.value = '';
+  if (labelEl) {
+    labelEl.textContent = 'Donor: none';
+    labelEl.classList.add('none');
+  }
+  if (compareEl) compareEl.innerHTML = '';
+}
+
+function deselectTexture() {
+  selectedTexture = null;
+  currentPreviewUrl = null;
+  resetEditToolsState();
+  setPickingDonor(false);
+  stopAnimationLoop();
+  syncCardSelectionClasses();
+  renderInspector();
+}
+
+async function loadTextures(forceClearCache = false) {
+  if (forceClearCache) {
+    inspectCache.clear();
+    imageCache.clear();
+    allTextures.forEach((t) => {
+      textureVersions.set(t.path, (textureVersions.get(t.path) || 0) + 1);
+    });
+  }
+
+  const res = await fetch('/api/textures');
+  const data = await res.json();
+  allTextures = data.textures;
+
+  const prevCategories = new Set(selectedCategories);
+  allCategories = data.categories;
+
+  if (allSelected) {
+    selectedCategories = new Set(allCategories);
+  } else {
+    selectedCategories = new Set([...prevCategories].filter((c) => allCategories.includes(c)));
+  }
+
+  const validPaths = new Set(allTextures.map((t) => t.path));
+  multiSelectedPaths = new Set([...multiSelectedPaths].filter((p) => validPaths.has(p)));
+  if (selectedTexture) {
+    selectedTexture = allTextures.find((t) => t.path === selectedTexture.path) || null;
+    if (!selectedTexture) {
+      resetEditToolsState();
+    }
+  }
+  if (donorTexture) {
+    donorTexture = allTextures.find((t) => t.path === donorTexture.path) || null;
+  }
+
+  renderCategoryDropdown();
+  rebuildGrid();
+  renderInspector();
+}
+
+function syncCardSelectionClasses() {
+  const grid = document.getElementById('textureGrid');
+  const cards = grid.querySelectorAll('.texture-card');
+  cards.forEach((card) => {
+    const p = card.dataset.path;
+    card.classList.toggle('active', Boolean(!multiSelectMode && selectedTexture && selectedTexture.path === p));
+    card.classList.toggle('multi-selected', Boolean(multiSelectMode && multiSelectedPaths.has(p)));
+    card.classList.toggle('donor', Boolean(donorTexture && donorTexture.path === p));
+
+    const cb = card.querySelector('.multi-check');
+    if (cb) cb.checked = multiSelectedPaths.has(p);
+  });
+}
+
+function getPrefixGroup(filename) {
+  const base = filename.replace(/\.png$/i, '');
+  const underscoreIdx = base.indexOf('_');
+  if (underscoreIdx > 0) {
+    const rawPrefix = base.slice(0, underscoreIdx).toLowerCase();
+    return {
+      key: rawPrefix,
+      title: rawPrefix.charAt(0).toUpperCase() + rawPrefix.slice(1),
+    };
+  }
+  return {
+    key: '_other',
+    title: 'Other',
+  };
+}
+
+function createTextureCard(tex) {
+  const card = document.createElement('div');
+  card.dataset.path = tex.path;
+  const isSelected = !multiSelectMode && selectedTexture && selectedTexture.path === tex.path;
+  const isMulti = multiSelectMode && multiSelectedPaths.has(tex.path);
+  const isDonor = donorTexture && donorTexture.path === tex.path;
+
+  card.className = 'texture-card'
+    + (isSelected ? ' active' : '')
+    + (isMulti ? ' multi-selected' : '')
+    + (isDonor ? ' donor' : '');
+
+  card.onclick = (e) => {
+    if (e.target && e.target.classList.contains('multi-check')) return;
+    if (isPickingDonor) {
+      chooseDonorTexture(tex);
+    } else if (multiSelectMode || e.ctrlKey || e.metaKey) {
+      if (!multiSelectMode) {
+        toggleMultiSelectMode(true);
+      }
+      toggleTextureInMulti(tex.path);
+    } else {
+      selectTexture(tex);
+    }
+  };
+
+  if (multiSelectMode) {
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'multi-check';
+    cb.checked = multiSelectedPaths.has(tex.path);
+    cb.onchange = () => toggleTextureInMulti(tex.path);
+    card.appendChild(cb);
+  }
+
+  if (tex.is_animated) {
+    const badge = document.createElement('span');
+    badge.className = 'anim-badge';
+    badge.textContent = `${tex.frame_count}f`;
+    card.appendChild(badge);
+
+    const canvas = document.createElement('canvas');
+    canvas.className = 'grid-anim checkerboard';
+    const frameW = tex.width || 16;
+    const frameH = tex.frame_size || tex.width || 16;
+    const totalFrames = Math.max(1, tex.frame_count || 1);
+    canvas.width = frameW;
+    canvas.height = frameH;
+
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+
+    const state = {
+      frame: 0,
+      totalFrames,
+      draw: () => {},
+    };
+
+    loadCachedImage(tex.path).then((img) => {
+      if (!img) return;
+      state.draw = () => {
+        ctx.clearRect(0, 0, frameW, frameH);
+        ctx.drawImage(img, 0, state.frame * frameH, frameW, frameH, 0, 0, frameW, frameH);
+      };
+      state.draw();
+    });
+
+    card._animState = state;
+    card.appendChild(canvas);
+    gridObserver.observe(card);
+  } else {
+    const img = document.createElement('img');
+    img.className = 'checkerboard';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.src = getTextureUrl(tex.path);
+    card.appendChild(img);
+  }
+
+  const label = document.createElement('div');
+  label.className = 'texture-name';
+  label.textContent = tex.name;
+  label.title = tex.path;
+
+  card.appendChild(label);
+  return card;
+}
+
+function rebuildGrid() {
+  gridObserver.disconnect();
+  visibleAnimatedCards.clear();
+
+  const grid = document.getElementById('textureGrid');
+  const search = document.getElementById('searchInput').value.toLowerCase();
+  const showAll = allSelected || selectedCategories.size === allCategories.length;
+
+  const fragment = document.createDocumentFragment();
+
+  const filtered = allTextures
+    .filter((tex) => {
+      const matchesName = tex.name.toLowerCase().includes(search);
+      const matchesCategory = showAll || selectedCategories.has(tex.category);
+      return matchesName && matchesCategory;
+    })
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+  if (filtered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-grid';
+    empty.textContent = 'No textures match the active search or category filters.';
+    fragment.appendChild(empty);
+    grid.innerHTML = '';
+    grid.appendChild(fragment);
+    return;
+  }
+
+  if (!groupByPrefix) {
+    const flatGrid = document.createElement('div');
+    flatGrid.className = 'prefix-cards';
+    filtered.forEach((tex) => flatGrid.appendChild(createTextureCard(tex)));
+    fragment.appendChild(flatGrid);
+    grid.innerHTML = '';
+    grid.appendChild(fragment);
+    return;
+  }
+
+  // Group dynamically by first prefix (e.g. rock_, tree_, soil_)
+  const groupsMap = new Map();
+  filtered.forEach((tex) => {
+    const grp = getPrefixGroup(tex.name);
+    if (!groupsMap.has(grp.key)) {
+      groupsMap.set(grp.key, {
+        key: grp.key,
+        title: grp.title,
+        items: [],
+      });
+    }
+    groupsMap.get(grp.key).items.push(tex);
+  });
+
+  const sortedGroups = Array.from(groupsMap.values()).sort((a, b) => {
+    if (a.key === '_other') return 1;
+    if (b.key === '_other') return -1;
+    return a.title.localeCompare(b.title, undefined, { sensitivity: 'base' });
+  });
+
+  sortedGroups.forEach((group) => {
+    const section = document.createElement('section');
+    section.className = 'prefix-section';
+
+    const header = document.createElement('div');
+    header.className = 'prefix-header';
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'prefix-title';
+    titleEl.textContent = group.title;
+
+    const countEl = document.createElement('div');
+    countEl.className = 'prefix-count';
+    countEl.textContent = `${group.items.length}`;
+
+    header.appendChild(titleEl);
+    header.appendChild(countEl);
+    section.appendChild(header);
+
+    const cardsGrid = document.createElement('div');
+    cardsGrid.className = 'prefix-cards';
+    group.items.forEach((tex) => cardsGrid.appendChild(createTextureCard(tex)));
+
+    section.appendChild(cardsGrid);
+    fragment.appendChild(section);
+  });
+
+  grid.innerHTML = '';
+  grid.appendChild(fragment);
+}
+
+function stopAnimationLoop() {
+  if (animTimer) {
+    clearInterval(animTimer);
+    animTimer = null;
+  }
+}
+
+function setupAnimatedPreview(tex, imgElement) {
+  stopAnimationLoop();
+  const canvas = document.getElementById('animCanvas');
+  const strip = document.getElementById('framesStrip');
+  const frameSizeInput = document.getElementById('frameSizeInput');
+  const frameInfo = document.getElementById('animFrameInfo');
+  if (!canvas || !strip || !frameSizeInput || !frameInfo) return;
+
+  frameSizeInput.value = tex.frame_size || 16;
+
+  const rebuildFrames = () => {
+    stopAnimationLoop();
+    animFrameIndex = 0;
+
+    const fSize = Math.max(1, parseInt(frameSizeInput.value, 10) || tex.frame_size || 16);
+    const totalFrames = Math.max(1, Math.floor(tex.height / fSize));
+    const frameWidth = tex.width;
+    const frameHeight = Math.min(fSize, tex.height);
+
+    canvas.width = frameWidth;
+    canvas.height = frameHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+
+    strip.innerHTML = '';
+    for (let i = 0; i < totalFrames; i++) {
+      const thumb = document.createElement('canvas');
+      thumb.width = frameWidth;
+      thumb.height = frameHeight;
+      thumb.className = 'checkerboard';
+      const tCtx = thumb.getContext('2d');
+      tCtx.imageSmoothingEnabled = false;
+      tCtx.drawImage(imgElement, 0, i * frameHeight, frameWidth, frameHeight, 0, 0, frameWidth, frameHeight);
+      thumb.onclick = () => {
+        animPlaying = false;
+        updatePlayButton();
+        animFrameIndex = i;
+        drawFrame(i);
+      };
+      strip.appendChild(thumb);
+    }
+
+    function drawFrame(idx) {
+      ctx.clearRect(0, 0, frameWidth, frameHeight);
+      ctx.drawImage(imgElement, 0, idx * frameHeight, frameWidth, frameHeight, 0, 0, frameWidth, frameHeight);
+      frameInfo.textContent = `Frame ${idx + 1}/${totalFrames} (${frameWidth}x${frameHeight})`;
+      Array.from(strip.children).forEach((el, i) => {
+        el.style.borderColor = i === idx ? 'var(--accent)' : 'var(--border)';
+      });
+    }
+
+    drawFrame(0);
+
+    if (animPlaying && totalFrames > 1) {
+      const intervalMs = Math.max(20, Math.round(1000 / Math.max(1, animFps)));
+      animTimer = setInterval(() => {
+        animFrameIndex = (animFrameIndex + 1) % totalFrames;
+        drawFrame(animFrameIndex);
+      }, intervalMs);
+    }
+  };
+
+  if (imgElement.complete && imgElement.naturalWidth > 0) {
+    rebuildFrames();
+  } else {
+    imgElement.onload = rebuildFrames;
+  }
+
+  frameSizeInput.onchange = rebuildFrames;
+  document.getElementById('fpsInput').onchange = (e) => {
+    animFps = Math.max(1, parseInt(e.target.value, 10) || 8);
+    rebuildFrames();
+  };
+  document.getElementById('toggleAnimBtn').onclick = () => {
+    animPlaying = !animPlaying;
+    updatePlayButton();
+    rebuildFrames();
+  };
+}
+
+function updatePlayButton() {
+  const btn = document.getElementById('toggleAnimBtn');
+  if (btn) btn.textContent = animPlaying ? 'Pause' : 'Play';
+}
+
+async function getTexturePalette(path) {
+  if (inspectCache.has(path)) {
+    return inspectCache.get(path);
+  }
+  const res = await fetch(`/api/inspect?path=${encodeURIComponent(path)}`);
+  const data = await res.json();
+  const palette = data.palette || [];
+  inspectCache.set(path, palette);
+  return palette;
+}
+
+function buildDefaultCopyName(baseTex, donorTex) {
+  if (!baseTex) return '';
+  const baseStem = baseTex.name.replace(/\.png$/i, '');
+  if (!donorTex) return `${baseStem}_copy.png`;
+  const donorStem = donorTex.name.replace(/\.png$/i, '');
+  return `${baseStem}_${donorStem}.png`;
+}
+
+function buildDefaultSuffixName(baseTex, suffix) {
+  if (!baseTex) return '';
+  const baseStem = baseTex.name.replace(/\.png$/i, '');
+  return `${baseStem}_${suffix}.png`;
+}
+
+async function renderInspector() {
+  const panel = document.getElementById('inspectorPanel');
+
+  if (multiSelectMode) {
+    stopAnimationLoop();
+    const selectedItems = Array.from(multiSelectedPaths);
+    panel.innerHTML = `
+      <div class="batch-box">
+        <div class="section-title" style="margin-bottom:0; color:#6ee7b7;">Batch Actions (${selectedItems.length} textures)</div>
+        <div class="batch-list">
+          ${selectedItems.length
+            ? selectedItems.map((p) => `<div>&bull; ${escapeHtml(p)}</div>`).join('')
+            : '<div>No textures selected yet.</div>'}
+        </div>
+        <div class="form-group" style="margin-bottom:0;">
+          <label for="batchCategoryInput">Move all selected to category (subfolder)</label>
+          <input type="text" id="batchCategoryInput" placeholder="e.g. blocks or items/tools">
+        </div>
+        <button type="button" id="batchMoveBtn" style="width:100%">Move Selected Textures</button>
+        <div class="danger-zone">
+          <button type="button" class="danger" id="batchDeleteBtn" style="width:100%" ${selectedItems.length === 0 ? 'disabled' : ''}>
+            Delete Selected Textures (${selectedItems.length})
+          </button>
+        </div>
+      </div>
+    `;
+    document.getElementById('batchMoveBtn').onclick = applyBatchOrganization;
+    document.getElementById('batchDeleteBtn').onclick = deleteSelectedBatch;
+    return;
+  }
+
+  if (!selectedTexture) {
+    stopAnimationLoop();
+    panel.innerHTML = '<div class="empty-state">Select a texture from the grid to inspect, organize, animate, edit colors, or delete.</div>';
+    return;
+  }
+
+  const tex = selectedTexture;
+  const palette = await getTexturePalette(tex.path);
+  if (!selectedTexture || selectedTexture.path !== tex.path) return;
+
+  const imgUrl = getTextureUrl(tex.path);
+
+  const donorOptions = [
+    `<option value="" ${!donorTexture ? 'selected' : ''}>-- None (unselected) --</option>`,
+    ...allTextures.map((t) => {
+      const safePath = escapeHtml(t.path);
+      const selectedAttr = donorTexture && donorTexture.path === t.path ? 'selected' : '';
+      return `<option value="${safePath}" ${selectedAttr}>${safePath}</option>`;
+    }),
+  ].join('');
+
+  const paletteHtml = palette.map((swatch) => {
+    const safeHex = escapeHtml(swatch.hex);
+    const isSel = swapSourceColor === swatch.hex;
+    return `
+      <button type="button" class="swatch ${isSel ? 'selected' : ''}" data-hex="${safeHex}" title="${swatch.count} px — click to swap">
+        <span class="swatch-color" style="background:${safeHex}"></span>
+        <span>${safeHex}</span>
+      </button>
+    `;
+  }).join('');
+
+  const showAnimSection = tex.is_animated || tex.height > tex.width;
+  const defaultCopyName = buildDefaultCopyName(tex, donorTexture);
+  const defaultSwapName = buildDefaultSuffixName(tex, 'swap');
+  const defaultAdjName = buildDefaultSuffixName(tex, 'adj');
+
+  panel.innerHTML = `
+    <div class="inspector-top">
+      <div style="font-size:13px; font-weight:700; color:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(tex.path)}">
+        ${escapeHtml(tex.name)}
+      </div>
+      <button type="button" class="secondary" id="deselectBtn">Deselect</button>
+    </div>
+
+    <div>
+      <div class="section-title">Preview &amp; Tiling (3x3)</div>
+      <div class="preview-row">
+        <img id="baseSourceImg" class="single-preview checkerboard" src="${imgUrl}">
+        <div class="tiling-grid checkerboard">
+          ${Array(9).fill(`<div style="background-image:url('${imgUrl}')"></div>`).join('')}
+        </div>
+        <div style="font-size:12px; color:var(--muted);">
+          <div><strong style="color:#fff">${tex.width}x${tex.height}</strong> px</div>
+          <div style="margin-top:4px;">Folder: ${escapeHtml(tex.category)}</div>
+          <div style="margin-top:4px;">${tex.is_animated ? `Animated (${tex.frame_count} frames)` : 'Static texture'}</div>
+        </div>
+      </div>
+
+      ${showAnimSection ? `
+        <div class="anim-controls">
+          <div class="anim-bar">
+            <canvas id="animCanvas" class="anim-canvas checkerboard"></canvas>
+            <div style="display:flex; flex-direction:column; gap:6px; flex:1;">
+              <div id="animFrameInfo" style="color:#fff; font-weight:600;"></div>
+              <div class="inline-row">
+                <button type="button" class="secondary" id="toggleAnimBtn">${animPlaying ? 'Pause' : 'Play'}</button>
+                <label for="fpsInput">FPS:</label>
+                <input type="number" id="fpsInput" value="${animFps}" min="1" max="60">
+              </div>
+              <div class="inline-row">
+                <label for="frameSizeInput">Frame px:</label>
+                <input type="number" id="frameSizeInput" value="${tex.frame_size}" min="1" max="512">
+              </div>
+            </div>
+          </div>
+          <div class="frames-strip" id="framesStrip"></div>
+        </div>
+      ` : ''}
+    </div>
+
+    <div>
+      <div class="section-title">Detected Palette (${palette.length} colors)</div>
+      <div class="palette-list" id="paletteList">${paletteHtml || '<span style="font-size:12px;color:var(--muted)">Transparent</span>'}</div>
+      <div class="helper-note" style="margin-top:6px;">Click a palette swatch to replace all matching pixels.</div>
+      <div id="colorSwapBox" class="tool-card" style="display:${swapSourceColor ? 'flex' : 'none'};"></div>
+    </div>
+
+    <div>
+      <div class="section-title">Color Adjustments</div>
+      <div class="tool-card">
+        <div class="slider-row">
+          <label for="adjHue">Hue</label>
+          <input type="range" id="adjHue" min="-180" max="180" step="1" value="${adjState.hue}">
+          <span class="slider-value" id="adjHueVal">${adjState.hue}&deg;</span>
+        </div>
+        <div class="slider-row">
+          <label for="adjSat">Saturation</label>
+          <input type="range" id="adjSat" min="0" max="200" step="1" value="${adjState.saturation}">
+          <span class="slider-value" id="adjSatVal">${adjState.saturation}%</span>
+        </div>
+        <div class="slider-row">
+          <label for="adjBright">Brightness</label>
+          <input type="range" id="adjBright" min="0" max="200" step="1" value="${adjState.brightness}">
+          <span class="slider-value" id="adjBrightVal">${adjState.brightness}%</span>
+        </div>
+        <div class="slider-row">
+          <label for="adjContrast">Contrast</label>
+          <input type="range" id="adjContrast" min="0" max="200" step="1" value="${adjState.contrast}">
+          <span class="slider-value" id="adjContrastVal">${adjState.contrast}%</span>
+        </div>
+
+        <div id="adjCompareContainer"></div>
+
+        <div class="form-group" style="margin-bottom:0;">
+          <label for="adjCopyNameInput">Copy file name</label>
+          <input type="text" id="adjCopyNameInput" value="${escapeHtml(defaultAdjName)}">
+        </div>
+        <div class="inline-row">
+          <button type="button" id="adjCopyBtn" style="flex:1">Create Copy</button>
+          <button type="button" class="secondary" id="adjOverwriteBtn">Overwrite</button>
+          <button type="button" class="secondary" id="adjResetBtn">Reset</button>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">Transfer Colors (Gradient Map)</div>
+      <div class="form-group">
+        <label for="donorSelect">Pull color palette from:</label>
+        <select id="donorSelect" style="width:100%">${donorOptions}</select>
+        <div class="inline-row" style="margin-top:4px;">
+          <button type="button" class="secondary ${isPickingDonor ? 'active-mode' : ''}" id="pickDonorBtn" style="flex:1">
+            ${isPickingDonor ? 'Picking...' : 'Pick from Grid'}
+          </button>
+          <button type="button" class="secondary" id="clearDonorBtn">Clear</button>
+        </div>
+        <div class="donor-tag ${donorTexture ? '' : 'none'}" id="donorPathLabel">
+          Donor: ${donorTexture ? escapeHtml(donorTexture.path) : 'none'}
+        </div>
+      </div>
+
+      <div id="compareContainer"></div>
+
+      <div class="form-group" style="margin-top:12px;">
+        <label for="copyNameInput">Copy file name</label>
+        <input type="text" id="copyNameInput" value="${escapeHtml(defaultCopyName)}" placeholder="e.g. rock_moss.png">
+      </div>
+
+      <div style="display:flex; gap:8px;">
+        <button type="button" id="transferCopyBtn" style="flex:1">Create Copy</button>
+        <button type="button" class="secondary" id="transferOverwriteBtn">Overwrite</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">Organize File</div>
+      <div class="form-group">
+        <label for="editName">File name</label>
+        <input type="text" id="editName" value="${escapeHtml(tex.name)}">
+      </div>
+      <div class="form-group">
+        <label for="editCategory">Category (subfolder)</label>
+        <input type="text" id="editCategory" value="${escapeHtml(tex.category)}" placeholder="e.g. blocks/wood">
+      </div>
+      <button type="button" id="saveOrgBtn" style="width:100%">Save Organization</button>
+    </div>
+
+    <div class="danger-zone">
+      <div class="section-title" style="margin-bottom:0; color:#fca5a5;">Delete Texture</div>
+      <button type="button" class="danger" id="deleteSingleBtn" style="width:100%">Delete Texture</button>
+    </div>
+  `;
+
+  document.getElementById('deselectBtn').onclick = deselectTexture;
+  document.getElementById('donorSelect').onchange = (e) => onDonorSelectChange(e.target.value);
+  document.getElementById('pickDonorBtn').onclick = () => setPickingDonor(!isPickingDonor);
+  document.getElementById('clearDonorBtn').onclick = clearDonorTexture;
+  document.getElementById('transferCopyBtn').onclick = () => applyColorTransfer(true);
+  document.getElementById('transferOverwriteBtn').onclick = () => applyColorTransfer(false);
+  document.getElementById('saveOrgBtn').onclick = saveOrganization;
+  document.getElementById('deleteSingleBtn').onclick = deleteCurrentTexture;
+
+  // Bind palette swatches for quick single-color swap
+  const paletteListEl = document.getElementById('paletteList');
+  paletteListEl.querySelectorAll('.swatch').forEach((swatchEl) => {
+    swatchEl.onclick = () => {
+      const hex = swatchEl.dataset.hex;
+      if (!hex) return;
+      swapSourceColor = hex;
+      swapTargetColor = hex;
+      paletteListEl.querySelectorAll('.swatch').forEach((el) => {
+        el.classList.toggle('selected', el.dataset.hex === hex);
+      });
+      renderColorSwapBox(defaultSwapName);
+    };
+  });
+
+  if (swapSourceColor) {
+    renderColorSwapBox(defaultSwapName);
+  }
+
+  // Bind color adjustment sliders
+  bindAdjustmentControls();
+
+  const sourceImg = document.getElementById('baseSourceImg');
+  if (showAnimSection) {
+    setupAnimatedPreview(tex, sourceImg);
+  } else {
+    stopAnimationLoop();
+  }
+
+  if (donorTexture) {
+    await updateColorPreview();
+  }
+}
+
+function renderColorSwapBox(defaultSwapName) {
+  const box = document.getElementById('colorSwapBox');
+  if (!box) return;
+  if (!swapSourceColor || !selectedTexture) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+
+  box.style.display = 'flex';
+  box.innerHTML = `
+    <div class="inline-row" style="justify-content:space-between;">
+      <span style="font-size:12px; color:#fff; font-weight:600;">Quick Color Swap</span>
+      <button type="button" class="secondary" id="swapResetBtn" style="padding:3px 8px; font-size:11px;">Cancel</button>
+    </div>
+    <div class="color-picker-row">
+      <span class="swatch-color" style="background:${escapeHtml(swapSourceColor)}"></span>
+      <span style="font-size:12px; color:var(--muted);">${escapeHtml(swapSourceColor)} &rarr;</span>
+      <input type="color" id="swapColorPicker" value="${escapeHtml(swapTargetColor)}">
+      <input type="text" id="swapHexInput" value="${escapeHtml(swapTargetColor)}" maxlength="7" style="width:92px;">
+    </div>
+    <div id="swapCompareContainer"></div>
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="swapCopyNameInput">Copy file name</label>
+      <input type="text" id="swapCopyNameInput" value="${escapeHtml(defaultSwapName || buildDefaultSuffixName(selectedTexture, 'swap'))}">
+    </div>
+    <div class="inline-row">
+      <button type="button" id="swapCopyBtn" style="flex:1">Create Copy</button>
+      <button type="button" class="secondary" id="swapOverwriteBtn">Overwrite</button>
+    </div>
+  `;
+
+  const picker = document.getElementById('swapColorPicker');
+  const hexInput = document.getElementById('swapHexInput');
+
+  const scheduleSwapPreview = () => {
+    if (swapDebounceTimer) clearTimeout(swapDebounceTimer);
+    swapDebounceTimer = setTimeout(updateSwapPreview, 120);
+  };
+
+  picker.oninput = () => {
+    swapTargetColor = picker.value;
+    hexInput.value = swapTargetColor;
+    scheduleSwapPreview();
+  };
+
+  hexInput.oninput = () => {
+    const val = hexInput.value.trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(val)) {
+      swapTargetColor = val.toLowerCase();
+      picker.value = swapTargetColor;
+      scheduleSwapPreview();
+    }
+  };
+
+  document.getElementById('swapResetBtn').onclick = () => {
+    swapSourceColor = null;
+    document.querySelectorAll('#paletteList .swatch').forEach((el) => el.classList.remove('selected'));
+    renderColorSwapBox();
+  };
+  document.getElementById('swapCopyBtn').onclick = () => applyColorSwap(true);
+  document.getElementById('swapOverwriteBtn').onclick = () => applyColorSwap(false);
+
+  updateSwapPreview();
+}
+
+async function updateSwapPreview() {
+  const container = document.getElementById('swapCompareContainer');
+  if (!container || !selectedTexture || !swapSourceColor) return;
+
+  const activePath = selectedTexture.path;
+  const origUrl = getTextureUrl(activePath);
+
+  container.innerHTML = `
+    <div class="compare-box" style="margin-top:0;">
+      <div class="compare-col">
+        <span>Original</span>
+        <img class="checkerboard" src="${origUrl}">
+      </div>
+      <div class="compare-col">
+        <span>Swapped</span>
+        <div id="swapPreviewSlot" style="color:var(--muted); padding: 40px 0;">Loading...</div>
+      </div>
+    </div>
+  `;
+
+  const res = await fetch('/api/preview-swap', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: activePath,
+      source_color: swapSourceColor,
+      target_color: swapTargetColor,
+    }),
+  });
+  const data = await res.json();
+
+  if (!selectedTexture || selectedTexture.path !== activePath) return;
+  const slot = document.getElementById('swapPreviewSlot');
+  if (!slot) return;
+
+  if (data.error) {
+    slot.textContent = data.error;
+    return;
+  }
+
+  slot.innerHTML = `<img class="checkerboard preview-img" src="${data.preview_data_url}">`;
+}
+
+async function applyColorSwap(saveAsNew) {
+  if (!selectedTexture || !swapSourceColor) return;
+  const target = document.getElementById('swapHexInput').value.trim();
+  if (!/^#[0-9a-fA-F]{6}$/.test(target)) {
+    alert('Enter a valid hex color such as #ff8800.');
+    return;
+  }
+
+  const copyInput = document.getElementById('swapCopyNameInput');
+  const customName = saveAsNew && copyInput ? copyInput.value : '';
+
+  const res = await fetch('/api/swap-color', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: selectedTexture.path,
+      source_color: swapSourceColor,
+      target_color: target,
+      save_as_new: saveAsNew,
+      custom_name: customName,
+    }),
+  });
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+
+  invalidateTextureCache(selectedTexture.path, !saveAsNew);
+  invalidateTextureCache(data.new_path, !saveAsNew);
+  resetEditToolsState();
+
+  await loadTextures();
+  const updated = allTextures.find((t) => t.path === data.new_path);
+  if (updated) selectTexture(updated);
+}
+
+function isAdjustmentDefault() {
+  return (
+    adjState.hue === 0
+    && adjState.saturation === 100
+    && adjState.brightness === 100
+    && adjState.contrast === 100
+  );
+}
+
+function bindAdjustmentControls() {
+  const hueEl = document.getElementById('adjHue');
+  const satEl = document.getElementById('adjSat');
+  const brightEl = document.getElementById('adjBright');
+  const contrastEl = document.getElementById('adjContrast');
+  if (!hueEl || !satEl || !brightEl || !contrastEl) return;
+
+  const syncFromInputs = () => {
+    adjState = {
+      hue: parseInt(hueEl.value, 10) || 0,
+      saturation: parseInt(satEl.value, 10),
+      brightness: parseInt(brightEl.value, 10),
+      contrast: parseInt(contrastEl.value, 10),
+    };
+    document.getElementById('adjHueVal').innerHTML = `${adjState.hue}&deg;`;
+    document.getElementById('adjSatVal').textContent = `${adjState.saturation}%`;
+    document.getElementById('adjBrightVal').textContent = `${adjState.brightness}%`;
+    document.getElementById('adjContrastVal').textContent = `${adjState.contrast}%`;
+
+    if (adjDebounceTimer) clearTimeout(adjDebounceTimer);
+    adjDebounceTimer = setTimeout(updateAdjustPreview, 120);
+  };
+
+  [hueEl, satEl, brightEl, contrastEl].forEach((input) => {
+    input.oninput = syncFromInputs;
+  });
+
+  document.getElementById('adjResetBtn').onclick = () => {
+    adjState = { hue: 0, saturation: 100, brightness: 100, contrast: 100 };
+    hueEl.value = '0';
+    satEl.value = '100';
+    brightEl.value = '100';
+    contrastEl.value = '100';
+    document.getElementById('adjHueVal').innerHTML = '0&deg;';
+    document.getElementById('adjSatVal').textContent = '100%';
+    document.getElementById('adjBrightVal').textContent = '100%';
+    document.getElementById('adjContrastVal').textContent = '100%';
+    const container = document.getElementById('adjCompareContainer');
+    if (container) container.innerHTML = '';
+  };
+
+  document.getElementById('adjCopyBtn').onclick = () => applyColorAdjustment(true);
+  document.getElementById('adjOverwriteBtn').onclick = () => applyColorAdjustment(false);
+
+  if (!isAdjustmentDefault()) {
+    updateAdjustPreview();
+  }
+}
+
+async function updateAdjustPreview() {
+  const container = document.getElementById('adjCompareContainer');
+  if (!container || !selectedTexture) return;
+  if (isAdjustmentDefault()) {
+    container.innerHTML = '';
+    return;
+  }
+
+  const activePath = selectedTexture.path;
+  const origUrl = getTextureUrl(activePath);
+
+  container.innerHTML = `
+    <div class="compare-box" style="margin-top:0;">
+      <div class="compare-col">
+        <span>Original</span>
+        <img class="checkerboard" src="${origUrl}">
+      </div>
+      <div class="compare-col">
+        <span>Adjusted</span>
+        <div id="adjPreviewSlot" style="color:var(--muted); padding: 40px 0;">Loading...</div>
+      </div>
+    </div>
+  `;
+
+  const res = await fetch('/api/preview-adjust', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: activePath,
+      hue: adjState.hue,
+      saturation: adjState.saturation / 100,
+      brightness: adjState.brightness / 100,
+      contrast: adjState.contrast / 100,
+    }),
+  });
+  const data = await res.json();
+
+  if (!selectedTexture || selectedTexture.path !== activePath) return;
+  const slot = document.getElementById('adjPreviewSlot');
+  if (!slot) return;
+
+  if (data.error) {
+    slot.textContent = data.error;
+    return;
+  }
+
+  slot.innerHTML = `<img class="checkerboard preview-img" src="${data.preview_data_url}">`;
+}
+
+async function applyColorAdjustment(saveAsNew) {
+  if (!selectedTexture) return;
+  const copyInput = document.getElementById('adjCopyNameInput');
+  const customName = saveAsNew && copyInput ? copyInput.value : '';
+
+  const res = await fetch('/api/adjust-color', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: selectedTexture.path,
+      hue: adjState.hue,
+      saturation: adjState.saturation / 100,
+      brightness: adjState.brightness / 100,
+      contrast: adjState.contrast / 100,
+      save_as_new: saveAsNew,
+      custom_name: customName,
+    }),
+  });
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+
+  invalidateTextureCache(selectedTexture.path, !saveAsNew);
+  invalidateTextureCache(data.new_path, !saveAsNew);
+  resetEditToolsState();
+
+  await loadTextures();
+  const updated = allTextures.find((t) => t.path === data.new_path);
+  if (updated) selectTexture(updated);
+}
+
+async function selectTexture(tex) {
+  if (!selectedTexture || selectedTexture.path !== tex.path) {
+    resetEditToolsState();
+  }
+  selectedTexture = tex;
+  currentPreviewUrl = null;
+  syncCardSelectionClasses();
+  await renderInspector();
+}
+
+function chooseDonorTexture(tex) {
+  donorTexture = tex;
+  setPickingDonor(false);
+  syncCardSelectionClasses();
+
+  const selectEl = document.getElementById('donorSelect');
+  const labelEl = document.getElementById('donorPathLabel');
+  const copyInput = document.getElementById('copyNameInput');
+  if (selectEl) selectEl.value = tex.path;
+  if (labelEl) {
+    labelEl.textContent = `Donor: ${tex.path}`;
+    labelEl.classList.remove('none');
+  }
+  if (copyInput && selectedTexture) {
+    copyInput.value = buildDefaultCopyName(selectedTexture, donorTexture);
+  }
+
+  updateColorPreview();
+}
+
+function onDonorSelectChange(newPath) {
+  if (!newPath) {
+    clearDonorTexture();
+    return;
+  }
+  const found = allTextures.find((t) => t.path === newPath);
+  if (found) {
+    donorTexture = found;
+    const labelEl = document.getElementById('donorPathLabel');
+    const copyInput = document.getElementById('copyNameInput');
+    if (labelEl) {
+      labelEl.textContent = `Donor: ${found.path}`;
+      labelEl.classList.remove('none');
+    }
+    if (copyInput && selectedTexture) {
+      copyInput.value = buildDefaultCopyName(selectedTexture, donorTexture);
+    }
+    syncCardSelectionClasses();
+    updateColorPreview();
+  }
+}
+
+async function updateColorPreview() {
+  const container = document.getElementById('compareContainer');
+  if (!container) return;
+
+  if (!selectedTexture || !donorTexture) {
+    container.innerHTML = '';
+    return;
+  }
+
+  const activeBasePath = selectedTexture.path;
+  const activeDonorPath = donorTexture.path;
+  const origUrl = getTextureUrl(activeBasePath);
+
+  container.innerHTML = `
+    <div class="compare-box">
+      <div class="compare-col">
+        <span id="origCompareLabel">Original</span>
+        <img class="checkerboard" src="${origUrl}">
+      </div>
+      <div class="compare-col">
+        <span id="previewCompareLabel">Preview (${escapeHtml(donorTexture.name)})</span>
+        <div id="previewSlot" style="color:var(--muted); padding: 40px 0;">Loading...</div>
+      </div>
+    </div>
+  `;
+
+  const res = await fetch('/api/preview-transfer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      base_path: activeBasePath,
+      palette_path: activeDonorPath,
+    }),
+  });
+  const data = await res.json();
+
+  if (!selectedTexture || !donorTexture || selectedTexture.path !== activeBasePath || donorTexture.path !== activeDonorPath) {
+    return;
+  }
+
+  const slot = document.getElementById('previewSlot');
+  if (!slot) return;
+
+  if (data.error) {
+    slot.textContent = data.error;
+    return;
+  }
+
+  if (data.stats) {
+    const origLbl = document.getElementById('origCompareLabel');
+    const prevLbl = document.getElementById('previewCompareLabel');
+    if (origLbl) origLbl.textContent = `Original (${data.stats.base_colors} colors)`;
+    if (prevLbl) prevLbl.textContent = `Preview (${data.stats.result_colors} colors)`;
+  }
+
+  currentPreviewUrl = data.preview_data_url;
+  slot.innerHTML = `<img class="checkerboard preview-img" src="${currentPreviewUrl}">`;
+}
+
+async function saveOrganization() {
+  if (!selectedTexture) return;
+  const oldPath = selectedTexture.path;
+  const newName = document.getElementById('editName').value;
+  const newCategory = document.getElementById('editCategory').value;
+
+  const res = await fetch('/api/organize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: oldPath,
+      new_name: newName,
+      new_category: newCategory,
+    }),
+  });
+
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+
+  invalidateTextureCache(oldPath, true);
+  invalidateTextureCache(data.new_path, true);
+
+  await loadTextures();
+  const updated = allTextures.find((t) => t.path === data.new_path);
+  if (updated) selectTexture(updated);
+}
+
+async function applyBatchOrganization() {
+  const paths = Array.from(multiSelectedPaths);
+  if (paths.length === 0) {
+    alert('Select at least one texture first.');
+    return;
+  }
+
+  const newCategory = document.getElementById('batchCategoryInput').value;
+  const res = await fetch('/api/batch-organize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      paths,
+      new_category: newCategory,
+    }),
+  });
+
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+
+  paths.forEach((p) => invalidateTextureCache(p, true));
+
+  multiSelectedPaths.clear();
+  updateMultiBanner();
+  await loadTextures();
+  renderInspector();
+
+  if (data.errors && data.errors.length > 0) {
+    alert(`Moved ${data.moved.length} item(s), with some issues:\n${data.errors.join('\n')}`);
+  }
+}
+
+async function deleteCurrentTexture() {
+  if (!selectedTexture) return;
+  const targetPath = selectedTexture.path;
+  if (!confirm(`Permanently delete "${targetPath}" from disk? This cannot be undone.`)) {
+    return;
+  }
+
+  const res = await fetch('/api/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: targetPath }),
+  });
+
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+
+  invalidateTextureCache(targetPath, true);
+  if (donorTexture && donorTexture.path === targetPath) {
+    donorTexture = null;
+  }
+  selectedTexture = null;
+  resetEditToolsState();
+  stopAnimationLoop();
+  await loadTextures();
+}
+
+async function deleteSelectedBatch() {
+  const paths = Array.from(multiSelectedPaths);
+  if (paths.length === 0) {
+    alert('Select at least one texture first.');
+    return;
+  }
+
+  const previewList = paths.slice(0, 6).join('\n') + (paths.length > 6 ? `\n...and ${paths.length - 6} more` : '');
+  if (!confirm(`Permanently delete ${paths.length} texture(s) from disk?\n\n${previewList}\n\nThis cannot be undone.`)) {
+    return;
+  }
+
+  const res = await fetch('/api/batch-delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paths }),
+  });
+
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+
+  paths.forEach((p) => invalidateTextureCache(p, true));
+  multiSelectedPaths.clear();
+  updateMultiBanner();
+  await loadTextures();
+
+  if (data.errors && data.errors.length > 0) {
+    alert(`Deleted ${data.deleted.length} item(s), with some issues:\n${data.errors.join('\n')}`);
+  }
+}
+
+async function applyColorTransfer(saveAsNew) {
+  if (!selectedTexture) return;
+  const donorPath = donorTexture ? donorTexture.path : document.getElementById('donorSelect').value;
+  if (!donorPath) {
+    alert('Select a donor texture first.');
+    return;
+  }
+
+  const copyNameInput = document.getElementById('copyNameInput');
+  const customName = saveAsNew && copyNameInput ? copyNameInput.value : '';
+
+  const res = await fetch('/api/transfer-colors', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      base_path: selectedTexture.path,
+      palette_path: donorPath,
+      save_as_new: saveAsNew,
+      custom_name: customName,
+    }),
+  });
+
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+
+  invalidateTextureCache(selectedTexture.path, !saveAsNew);
+  invalidateTextureCache(data.new_path, !saveAsNew);
+
+  await loadTextures();
+  const updated = allTextures.find((t) => t.path === data.new_path);
+  if (updated) selectTexture(updated);
+}
+
+// Topbar & banner event listeners
+document.getElementById('searchInput').addEventListener('input', () => {
+  saveState();
+  rebuildGrid();
+});
+document.getElementById('categoryFilterBtn').addEventListener('click', toggleCategoryDropdown);
+document.getElementById('groupPrefixBtn').addEventListener('click', togglePrefixGrouping);
+document.getElementById('multiSelectBtn').addEventListener('click', () => toggleMultiSelectMode());
+document.getElementById('zoomOutBtn').addEventListener('click', () => adjustZoom(-16));
+document.getElementById('zoomInBtn').addEventListener('click', () => adjustZoom(16));
+document.getElementById('refreshBtn').addEventListener('click', () => loadTextures(true));
+document.getElementById('cancelPickingBtn').addEventListener('click', () => setPickingDonor(false));
+document.getElementById('clearMultiBtn').addEventListener('click', clearMultiSelection);
+document.getElementById('exitMultiBtn').addEventListener('click', () => toggleMultiSelectMode(false));
+
+loadTextures();
