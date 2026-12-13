@@ -2,6 +2,8 @@
 
 A lightweight web-based studio for browsing, inspecting, organizing, recoloring, and editing pixel-art voxel textures.
 
+![VoxelTextureTools Screenshot](screenshot.png)
+
 ## Features
 
 - **Texture Grid & Filtering**: Search by one or more comma-separated terms (e.g. `grass, moss`), filter across multiple category subfolders with persistent `localStorage` state, adjust grid zoom, and toggle between prefix-grouped sections (`rock_`, `tree_`, `soil_`, etc.) or a flat alphabetical grid.
@@ -61,9 +63,9 @@ VoxelTextureTools/
 
      Then open `http://127.0.0.1:5000` in your browser.
 
-## Windows Desktop Shortcut (IDE + Integrated Terminal Server + Web App)
+## Windows Desktop Shortcut (IDE + Server + Web App, No CMD Window)
 
-To create a Desktop shortcut that opens only the IDE (with no separate CMD window), automatically starts the Flask server inside the IDE's integrated terminal, opens `http://127.0.0.1:5000` in your browser, and uses `static/app_icon.ico` as its icon:
+To create a Desktop shortcut that opens/focuses Antigravity IDE (or VS Code), ensures the Flask server is running (even if the IDE was already open), opens `http://127.0.0.1:5000` in your browser without leaving a CMD window open, and uses `static/app_icon.ico` as its icon:
 
 - **Automatic setup (PowerShell)**:
 
@@ -71,14 +73,14 @@ To create a Desktop shortcut that opens only the IDE (with no separate CMD windo
   powershell -ExecutionPolicy Bypass -File .\create_desktop_shortcut.ps1
   ```
 
-  When the project opens in Antigravity IDE / VS Code for the first time, allow automatic folder tasks if prompted (`Tasks: Manage Automatic Tasks in Folder -> Allow Automatic Tasks in Folder`). You can also trigger or restart the server anytime with **`Ctrl+Shift+B`**.
+  Inside the IDE, you can also run or restart the server in the integrated terminal anytime by pressing **`Ctrl+Shift+B`**.
 
 - **Manual setup**:
   1. Right-click your Windows Desktop and select **New -> Shortcut**.
-  2. Set the **location** to your IDE executable followed by the project folder path, for example:
+  2. Set the **location** to:
 
      ```text
-     "%LOCALAPPDATA%\Programs\Antigravity IDE\Antigravity IDE.exe" "C:\Users\Rodrigo\Documents\BevyProjects\VoxelTextureTools"
+     wscript.exe "C:\Users\Rodrigo\Documents\BevyProjects\VoxelTextureTools\launch_silent.vbs"
      ```
 
   3. Click **Next**, name the shortcut **VoxelTextureTools**, and click **Finish**.
