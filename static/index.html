@@ -4,14 +4,37 @@
   <meta charset="UTF-8">
   <title>VoxelTextureTools — Texture Studio</title>
   <link rel="stylesheet" href="/static/styles.css">
+  <link rel="icon" type="image/png" href="/static/favicon.png">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
 
 <header>
-  <div class="brand">VoxelTextureTools</div>
+  <div class="brand">
+    <img src="/static/logo.png" alt="VoxelTextureTools logo" class="brand-logo">
+    <span>VoxelTextureTools</span>
+  </div>
   <div class="controls">
-    <input type="text" id="searchInput" placeholder="Search texture by name..." style="flex: 1;">
+    <input type="text" id="searchInput" placeholder="Search textures (e.g. grass, moss)..." style="flex: 1;">
+
+    <button
+      type="button"
+      class="secondary"
+      id="openFolderBtn"
+      title="Open a texture folder on your computer"
+    >
+      Open Folder
+    </button>
+
+    <button
+      type="button"
+      class="secondary"
+      id="resetFolderBtn"
+      title="Return to default textures/ folder"
+      style="display: none;"
+    >
+      Default Folder
+    </button>
 
     <div class="multi-filter" id="categoryFilterBox">
       <button type="button" class="secondary" id="categoryFilterBtn">

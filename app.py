@@ -1,6 +1,9 @@
 import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
+from uuid import uuid4
 from flask import Flask, jsonify, request, send_from_directory
 from PIL import Image
 
@@ -15,9 +18,10 @@ from image_ops import (
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 
 # Base directory for texture files.
-# Update this path to point directly to your game's textures folder if needed.
-TEXTURES_DIR = Path(__file__).parent / "textures"
-TEXTURES_DIR.mkdir(exist_ok=True)
+# Defaults to the project's local textures/ folder; can be switched at runtime via Open Folder.
+DEFAULT_TEXTURES_DIR = (Path(__file__).parent / "textures").resolve()
+TEXTURES_DIR = DEFAULT_TEXTURES_DIR
+DEFAULT_TEXTURES_DIR.mkdir(exist_ok=True)
 
 
 def sanitize_png_name(raw_name: str, fallback: str) -> str:
@@ -150,6 +154,85 @@ def list_textures():
     return jsonify({
         "textures": items,
         "categories": sorted(categories),
+        "current_folder": str(TEXTURES_DIR.resolve()),
+        "default_folder": str(DEFAULT_TEXTURES_DIR),
+        "is_default_folder": TEXTURES_DIR.resolve() == DEFAULT_TEXTURES_DIR,
+    })
+
+
+@app.route("/api/open-folder", methods=["POST"])
+def open_folder():
+    """Switch active textures directory via direct path or OS folder picker."""
+    global TEXTURES_DIR
+
+    data = request.get_json(silent=True) or {}
+    requested_path = (data.get("path") or "").strip()
+
+    if requested_path:
+        chosen_dir = Path(requested_path).expanduser().resolve()
+        if not chosen_dir.is_dir():
+            return jsonify({"error": "Selected path is not a valid directory"}), 400
+        TEXTURES_DIR = chosen_dir
+        return jsonify({
+            "success": True,
+            "current_folder": str(TEXTURES_DIR),
+            "is_default_folder": TEXTURES_DIR == DEFAULT_TEXTURES_DIR,
+        })
+
+    picker_script = (
+        "import sys, tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "root.attributes('-topmost', True)\n"
+        "selected = filedialog.askdirectory(title='Select Textures Folder', initialdir=sys.argv[1])\n"
+        "root.destroy()\n"
+        "print(selected or '')\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", picker_script, str(TEXTURES_DIR.resolve())],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except Exception as exc:
+        return jsonify({"error": f"Failed to open folder dialog: {exc}"}), 500
+
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or "").strip() or "Folder picker failed"
+        return jsonify({"error": err_msg}), 500
+
+    selected = proc.stdout.strip()
+    if not selected:
+        return jsonify({
+            "cancelled": True,
+            "current_folder": str(TEXTURES_DIR.resolve()),
+            "is_default_folder": TEXTURES_DIR.resolve() == DEFAULT_TEXTURES_DIR,
+        })
+
+    chosen_dir = Path(selected).resolve()
+    if not chosen_dir.is_dir():
+        return jsonify({"error": "Selected path is not a valid directory"}), 400
+
+    TEXTURES_DIR = chosen_dir
+    return jsonify({
+        "success": True,
+        "current_folder": str(TEXTURES_DIR),
+        "is_default_folder": TEXTURES_DIR == DEFAULT_TEXTURES_DIR,
+    })
+
+
+@app.route("/api/reset-folder", methods=["POST"])
+def reset_folder():
+    """Return active textures directory back to the default textures/ folder."""
+    global TEXTURES_DIR
+    DEFAULT_TEXTURES_DIR.mkdir(exist_ok=True)
+    TEXTURES_DIR = DEFAULT_TEXTURES_DIR
+    return jsonify({
+        "success": True,
+        "current_folder": str(TEXTURES_DIR),
+        "is_default_folder": True,
     })
 
 
@@ -303,6 +386,182 @@ def batch_delete():
     return jsonify({
         "success": len(errors) == 0,
         "deleted": deleted,
+        "errors": errors,
+    })
+
+
+@app.route("/api/batch-rename", methods=["POST"])
+def batch_rename():
+    """Safely rename multiple textures in place after full collision validation."""
+    data = request.json or {}
+    renames = data.get("renames") or []
+
+    if not isinstance(renames, list) or len(renames) == 0:
+        return jsonify({"error": "No rename items provided"}), 400
+
+    resolved_root = TEXTURES_DIR.resolve()
+    entries = []
+    seen_sources = set()
+
+    for item in renames:
+        if not isinstance(item, dict):
+            return jsonify({"error": "Invalid rename payload"}), 400
+
+        old_rel = (item.get("path") or "").strip()
+        raw_new_name = (item.get("new_name") or "").strip()
+
+        if not raw_new_name or "/" in raw_new_name or "\\" in raw_new_name:
+            return jsonify({"error": f"Invalid target filename for {old_rel}"}), 400
+
+        try:
+            old_full = resolve_texture_path(old_rel)
+        except ValueError as exc:
+            return jsonify({"error": f"{old_rel}: {exc}"}), 400
+
+        if not old_full.is_file():
+            return jsonify({"error": f"Source file not found: {old_rel}"}), 404
+
+        src_key = str(old_full).lower()
+        if src_key in seen_sources:
+            return jsonify({"error": f"Duplicate source entry: {old_rel}"}), 400
+        seen_sources.add(src_key)
+
+        clean_name = sanitize_png_name(raw_new_name, old_full.name)
+        new_full = (old_full.parent / clean_name).resolve()
+        if resolved_root not in new_full.parents:
+            return jsonify({"error": f"Invalid target path for {old_rel}"}), 400
+
+        entries.append({
+            "old_rel": old_rel,
+            "old_full": old_full,
+            "new_full": new_full,
+            "src_key": src_key,
+            "dst_key": str(new_full).lower(),
+        })
+
+    # Detect duplicate destinations within the batch and collisions with existing disk files
+    collisions = []
+    target_counts = {}
+    for entry in entries:
+        dst_key = entry["dst_key"]
+        target_counts[dst_key] = target_counts.get(dst_key, 0) + 1
+
+    for entry in entries:
+        dst_key = entry["dst_key"]
+        new_rel = str(entry["new_full"].relative_to(resolved_root)).replace("\\", "/")
+        if target_counts[dst_key] > 1:
+            collisions.append(f"{entry['old_rel']} -> {new_rel} (duplicate target)")
+        elif (
+            dst_key != entry["src_key"]
+            and entry["new_full"].exists()
+            and dst_key not in seen_sources
+        ):
+            collisions.append(f"{entry['old_rel']} -> {new_rel} (already exists)")
+
+    if collisions:
+        return jsonify({
+            "error": "Rename collision detected",
+            "collisions": collisions,
+        }), 400
+
+    # Two-phase rename prevents clobbering during swapped or chained renames
+    staged = []
+    for entry in entries:
+        if entry["old_full"] == entry["new_full"]:
+            continue
+        temp_full = entry["old_full"].parent / f".__tmp_rename_{uuid4().hex}_{entry['old_full'].name}"
+        shutil.move(str(entry["old_full"]), str(temp_full))
+        staged.append((entry, temp_full))
+
+    for entry, temp_full in staged:
+        shutil.move(str(temp_full), str(entry["new_full"]))
+
+    renamed = [
+        {
+            "old_path": entry["old_rel"],
+            "new_path": str(entry["new_full"].relative_to(resolved_root)).replace("\\", "/"),
+        }
+        for entry in entries
+    ]
+    return jsonify({"success": True, "renamed": renamed})
+
+
+@app.route("/api/batch-transfer-colors", methods=["POST"])
+def batch_transfer_colors():
+    """Apply palette-matched color transfer from one donor onto multiple base textures."""
+    data = request.json or {}
+    paths = data.get("paths") or []
+    palette_rel = data.get("palette_path", "")
+    output_mode = (data.get("output_mode") or "suffix").strip().lower()
+    affix = (data.get("affix") or "").strip()
+
+    if not isinstance(paths, list) or len(paths) == 0:
+        return jsonify({"error": "No base textures selected"}), 400
+
+    if output_mode not in {"prefix", "suffix", "overwrite"}:
+        return jsonify({"error": "Invalid output mode"}), 400
+
+    if "/" in affix or "\\" in affix:
+        return jsonify({"error": "Prefix/suffix cannot contain path separators"}), 400
+
+    try:
+        palette_full = resolve_texture_path(palette_rel)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not palette_full.is_file():
+        return jsonify({"error": "Donor texture not found"}), 404
+
+    if output_mode == "prefix" and not affix:
+        affix = f"{palette_full.stem}_"
+    elif output_mode == "suffix" and not affix:
+        affix = f"_{palette_full.stem}"
+
+    resolved_root = TEXTURES_DIR.resolve()
+    processed = []
+    errors = []
+
+    for rel_path in paths:
+        try:
+            base_full = resolve_texture_path(rel_path)
+        except ValueError:
+            errors.append(f"{rel_path}: invalid path")
+            continue
+
+        if not base_full.is_file():
+            errors.append(f"{rel_path}: not found")
+            continue
+
+        try:
+            result_img, stats = compute_transferred_image(base_full, palette_full)
+        except ValueError as exc:
+            errors.append(f"{rel_path}: {exc}")
+            continue
+
+        if output_mode == "overwrite":
+            out_full = base_full
+        elif output_mode == "prefix":
+            out_name = sanitize_png_name(f"{affix}{base_full.stem}.png", base_full.name)
+            out_full = (base_full.parent / out_name).resolve()
+        else:
+            out_name = sanitize_png_name(f"{base_full.stem}{affix}.png", base_full.name)
+            out_full = (base_full.parent / out_name).resolve()
+
+        if resolved_root not in out_full.parents:
+            errors.append(f"{rel_path}: invalid output path")
+            continue
+
+        result_img.save(out_full)
+        out_rel = str(out_full.relative_to(resolved_root)).replace("\\", "/")
+        processed.append({
+            "source": rel_path,
+            "new_path": out_rel,
+            "stats": stats,
+        })
+
+    return jsonify({
+        "success": len(errors) == 0,
+        "processed": processed,
         "errors": errors,
     })
 

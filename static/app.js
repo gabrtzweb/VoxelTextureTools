@@ -5,6 +5,8 @@ let allCategories = [];
 let selectedCategories = new Set();
 let allSelected = true;
 let groupByPrefix = true;
+let currentFolder = '';
+let isDefaultFolder = true;
 
 let selectedTexture = null;
 let donorTexture = null;
@@ -13,6 +15,12 @@ let currentPreviewUrl = null;
 
 let multiSelectMode = false;
 let multiSelectedPaths = new Set();
+let batchTransferMode = 'prefix';
+let batchTransferAffix = '';
+let batchAffixManual = false;
+let batchRenameMode = 'add_prefix';
+let batchRenameArg1 = '';
+let batchRenameArg2 = '';
 
 // Per-texture tools state (reset when changing selectedTexture)
 let swapSourceColor = null;
@@ -294,6 +302,7 @@ function clearMultiSelection() {
   multiSelectedPaths.clear();
   updateMultiBanner();
   syncCardSelectionClasses();
+  syncSectionSelectButtons();
   renderInspector();
 }
 
@@ -305,7 +314,31 @@ function toggleTextureInMulti(path) {
   }
   updateMultiBanner();
   syncCardSelectionClasses();
+  syncSectionSelectButtons();
   renderInspector();
+}
+
+function toggleSectionSelection(paths) {
+  if (!paths || paths.length === 0) return;
+  const allInSection = paths.every((p) => multiSelectedPaths.has(p));
+  if (allInSection) {
+    paths.forEach((p) => multiSelectedPaths.delete(p));
+  } else {
+    paths.forEach((p) => multiSelectedPaths.add(p));
+  }
+  updateMultiBanner();
+  syncCardSelectionClasses();
+  syncSectionSelectButtons();
+  renderInspector();
+}
+
+function syncSectionSelectButtons() {
+  document.querySelectorAll('.section-select-btn').forEach((btn) => {
+    const raw = btn.dataset.paths || '';
+    const paths = raw ? JSON.parse(raw) : [];
+    const allIn = paths.length > 0 && paths.every((p) => multiSelectedPaths.has(p));
+    btn.textContent = allIn ? 'Deselect Section' : 'Select Section';
+  });
 }
 
 function updateMultiBanner() {
@@ -318,7 +351,7 @@ function updateMultiBanner() {
 function setPickingDonor(active) {
   isPickingDonor = active;
   document.getElementById('pickingBanner').classList.toggle('visible', active);
-  const btn = document.getElementById('pickDonorBtn');
+  const btn = document.getElementById('pickDonorBtn') || document.getElementById('batchPickDonorBtn');
   if (btn) {
     btn.classList.toggle('active-mode', active);
     btn.textContent = active ? 'Picking...' : 'Pick from Grid';
@@ -331,8 +364,8 @@ function clearDonorTexture() {
   setPickingDonor(false);
   syncCardSelectionClasses();
 
-  const selectEl = document.getElementById('donorSelect');
-  const labelEl = document.getElementById('donorPathLabel');
+  const selectEl = document.getElementById('donorSelect') || document.getElementById('batchDonorSelect');
+  const labelEl = document.getElementById('donorPathLabel') || document.getElementById('batchDonorPathLabel');
   const compareEl = document.getElementById('compareContainer');
 
   if (selectEl) selectEl.value = '';
@@ -341,6 +374,18 @@ function clearDonorTexture() {
     labelEl.classList.add('none');
   }
   if (compareEl) compareEl.innerHTML = '';
+
+  const useBtn = document.getElementById('useAsDonorBtn');
+  if (useBtn) {
+    useBtn.classList.remove('active-mode');
+    useBtn.textContent = 'Use as Donor';
+  }
+  if (multiSelectMode) {
+    if (!batchAffixManual) {
+      batchTransferAffix = '';
+    }
+    updateBatchTransferPreview();
+  }
 }
 
 function deselectTexture() {
@@ -365,6 +410,9 @@ async function loadTextures(forceClearCache = false) {
   const res = await fetch('/api/textures');
   const data = await res.json();
   allTextures = data.textures;
+  currentFolder = data.current_folder || '';
+  isDefaultFolder = data.is_default_folder !== false;
+  updateFolderControls();
 
   const prevCategories = new Set(selectedCategories);
   allCategories = data.categories;
@@ -515,14 +563,20 @@ function rebuildGrid() {
   visibleAnimatedCards.clear();
 
   const grid = document.getElementById('textureGrid');
-  const search = document.getElementById('searchInput').value.toLowerCase();
+  const rawSearch = document.getElementById('searchInput').value.toLowerCase();
+  const searchTerms = rawSearch
+    .split(',')
+    .map((term) => term.trim())
+    .filter(Boolean);
   const showAll = allSelected || selectedCategories.size === allCategories.length;
 
   const fragment = document.createDocumentFragment();
 
   const filtered = allTextures
     .filter((tex) => {
-      const matchesName = tex.name.toLowerCase().includes(search);
+      const lowerName = tex.name.toLowerCase();
+      const matchesName = searchTerms.length === 0
+        || searchTerms.some((term) => lowerName.includes(term));
       const matchesCategory = showAll || selectedCategories.has(tex.category);
       return matchesName && matchesCategory;
     })
@@ -575,6 +629,9 @@ function rebuildGrid() {
     const header = document.createElement('div');
     header.className = 'prefix-header';
 
+    const leftEl = document.createElement('div');
+    leftEl.className = 'prefix-header-left';
+
     const titleEl = document.createElement('div');
     titleEl.className = 'prefix-title';
     titleEl.textContent = group.title;
@@ -583,8 +640,28 @@ function rebuildGrid() {
     countEl.className = 'prefix-count';
     countEl.textContent = `${group.items.length}`;
 
-    header.appendChild(titleEl);
-    header.appendChild(countEl);
+    leftEl.appendChild(titleEl);
+    leftEl.appendChild(countEl);
+    header.appendChild(leftEl);
+
+    if (multiSelectMode) {
+      const rightEl = document.createElement('div');
+      rightEl.className = 'prefix-header-right';
+
+      const sectionPaths = group.items.map((t) => t.path);
+      const allInSection = sectionPaths.every((p) => multiSelectedPaths.has(p));
+
+      const secBtn = document.createElement('button');
+      secBtn.type = 'button';
+      secBtn.className = 'secondary section-select-btn';
+      secBtn.dataset.paths = JSON.stringify(sectionPaths);
+      secBtn.textContent = allInSection ? 'Deselect Section' : 'Select Section';
+      secBtn.onclick = () => toggleSectionSelection(sectionPaths);
+
+      rightEl.appendChild(secBtn);
+      header.appendChild(rightEl);
+    }
+
     section.appendChild(header);
 
     const cardsGrid = document.createElement('div');
@@ -716,25 +793,449 @@ function buildDefaultSuffixName(baseTex, suffix) {
   return `${baseStem}_${suffix}.png`;
 }
 
+function updateFolderControls() {
+  const openBtn = document.getElementById('openFolderBtn');
+  const resetBtn = document.getElementById('resetFolderBtn');
+  if (openBtn) {
+    openBtn.title = currentFolder
+      ? `Current folder: ${currentFolder} (click to open another folder)`
+      : 'Open a texture folder on your computer';
+  }
+  if (resetBtn) {
+    resetBtn.style.display = isDefaultFolder ? 'none' : '';
+  }
+}
+
+async function switchFolderResetState() {
+  selectedTexture = null;
+  donorTexture = null;
+  currentPreviewUrl = null;
+  multiSelectedPaths.clear();
+  allSelected = true;
+  selectedCategories.clear();
+  resetEditToolsState();
+  setPickingDonor(false);
+  stopAnimationLoop();
+  updateMultiBanner();
+  await loadTextures(true);
+}
+
+async function openFolderPicker() {
+  const res = await fetch('/api/open-folder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+  if (data.cancelled) return;
+  await switchFolderResetState();
+}
+
+async function resetToDefaultFolder() {
+  const res = await fetch('/api/reset-folder', { method: 'POST' });
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+  await switchFolderResetState();
+}
+
+function getDefaultBatchAffix(mode, donorTex) {
+  if (!donorTex) return '';
+  const stem = donorTex.name.replace(/\.png$/i, '');
+  if (mode === 'prefix') return `${stem}_`;
+  if (mode === 'suffix') return `_${stem}`;
+  return '';
+}
+
+function computeBatchTransferTargetName(texName, mode, affix) {
+  const stem = texName.replace(/\.png$/i, '');
+  if (mode === 'overwrite') return texName;
+  const cleanAffix = (affix || '').trim();
+  const effective = cleanAffix || getDefaultBatchAffix(mode, donorTexture);
+  if (mode === 'prefix') return `${effective}${stem}.png`;
+  return `${stem}${effective}.png`;
+}
+
+function computeRenamedFilename(origName, mode, arg1, arg2) {
+  const stem = origName.replace(/\.png$/i, '');
+  const a1 = (arg1 || '').trim();
+  const a2 = (arg2 || '').trim();
+  let nextStem = stem;
+
+  if (mode === 'add_prefix') {
+    nextStem = a1 ? `${a1}${stem}` : stem;
+  } else if (mode === 'remove_prefix') {
+    if (a1 && stem.startsWith(a1)) {
+      nextStem = stem.slice(a1.length) || stem;
+    }
+  } else if (mode === 'replace_prefix') {
+    if (a1 && stem.startsWith(a1)) {
+      nextStem = `${a2}${stem.slice(a1.length)}` || stem;
+    }
+  } else if (mode === 'add_suffix') {
+    nextStem = a1 ? `${stem}${a1}` : stem;
+  } else if (mode === 'remove_suffix') {
+    if (a1 && stem.endsWith(a1)) {
+      nextStem = stem.slice(0, stem.length - a1.length) || stem;
+    }
+  } else if (mode === 'find_replace') {
+    if (a1) {
+      nextStem = stem.split(a1).join(a2) || stem;
+    }
+  }
+
+  return `${nextStem}.png`;
+}
+
+function buildBatchRenamePlan(selectedItems) {
+  const texByPath = new Map(allTextures.map((t) => [t.path, t]));
+  const selectedSet = new Set(selectedItems);
+  const existingByDirAndLower = new Set(
+    allTextures
+      .filter((t) => !selectedSet.has(t.path))
+      .map((t) => {
+        const dir = t.path.includes('/') ? t.path.slice(0, t.path.lastIndexOf('/')) : '';
+        return `${dir}::${t.name.toLowerCase()}`;
+      }),
+  );
+
+  const plan = selectedItems.map((p) => {
+    const tex = texByPath.get(p);
+    const oldName = tex ? tex.name : p.split('/').pop();
+    const dir = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
+    const newName = computeRenamedFilename(oldName, batchRenameMode, batchRenameArg1, batchRenameArg2);
+    const invalidChars = /[\\/]/.test(newName) || newName === '.png';
+    return {
+      path: p,
+      dir,
+      oldName,
+      newName,
+      targetKey: `${dir}::${newName.toLowerCase()}`,
+      changed: newName !== oldName,
+      invalidChars,
+      collisionReason: '',
+    };
+  });
+
+  const targetCounts = new Map();
+  plan.forEach((row) => {
+    targetCounts.set(row.targetKey, (targetCounts.get(row.targetKey) || 0) + 1);
+  });
+
+  plan.forEach((row) => {
+    if (row.invalidChars) {
+      row.collisionReason = 'invalid name';
+    } else if (targetCounts.get(row.targetKey) > 1) {
+      row.collisionReason = 'duplicate target';
+    } else if (row.changed && existingByDirAndLower.has(row.targetKey)) {
+      row.collisionReason = 'already exists';
+    }
+  });
+
+  return plan;
+}
+
+function updateBatchTransferPreview() {
+  const previewEl = document.getElementById('batchTransferPreview');
+  const affixGroup = document.getElementById('batchAffixGroup');
+  const affixInput = document.getElementById('batchTransferAffix');
+  if (affixGroup) {
+    affixGroup.style.display = batchTransferMode === 'overwrite' ? 'none' : 'flex';
+  }
+  if (affixInput && !batchAffixManual) {
+    batchTransferAffix = getDefaultBatchAffix(batchTransferMode, donorTexture);
+    affixInput.value = batchTransferAffix;
+  }
+  if (!previewEl) return;
+
+  const selectedItems = Array.from(multiSelectedPaths);
+  if (selectedItems.length === 0) {
+    previewEl.textContent = 'Select textures to see output filenames.';
+    return;
+  }
+  if (!donorTexture) {
+    previewEl.textContent = 'Choose a donor texture to enable batch color transfer.';
+    return;
+  }
+
+  const samples = selectedItems.slice(0, 3).map((p) => {
+    const oldName = p.split('/').pop();
+    const newName = computeBatchTransferTargetName(oldName, batchTransferMode, batchTransferAffix);
+    return `${oldName} -> ${newName}`;
+  });
+  const extra = selectedItems.length > 3 ? ` (+${selectedItems.length - 3} more)` : '';
+  previewEl.textContent = `${samples.join(' | ')}${extra}`;
+}
+
+function renderBatchRenamePreview() {
+  const previewList = document.getElementById('batchRenamePreview');
+  const applyBtn = document.getElementById('batchRenameApplyBtn');
+  if (!previewList) return;
+
+  const selectedItems = Array.from(multiSelectedPaths);
+  if (selectedItems.length === 0) {
+    previewList.innerHTML = '<div class="rename-row">No textures selected.</div>';
+    if (applyBtn) applyBtn.disabled = true;
+    return;
+  }
+
+  const plan = buildBatchRenamePlan(selectedItems);
+  const hasCollisions = plan.some((r) => Boolean(r.collisionReason));
+  const changedCount = plan.filter((r) => r.changed).length;
+
+  previewList.innerHTML = plan.map((row) => {
+    const cls = row.collisionReason ? 'collision' : (row.changed ? 'changed' : '');
+    const badge = row.collisionReason
+      ? `<span class="badge-collision">${escapeHtml(row.collisionReason)}</span>`
+      : '';
+    return `
+      <div class="rename-row ${cls}">
+        <span>${escapeHtml(row.oldName)} &rarr; ${escapeHtml(row.newName)}</span>
+        ${badge}
+      </div>
+    `;
+  }).join('');
+
+  if (applyBtn) {
+    applyBtn.disabled = hasCollisions || changedCount === 0;
+  }
+}
+
+function syncBatchRenameInputs() {
+  const arg1Group = document.getElementById('batchRenameArg1Group');
+  const arg2Group = document.getElementById('batchRenameArg2Group');
+  const arg1Label = document.getElementById('batchRenameArg1Label');
+  const arg2Label = document.getElementById('batchRenameArg2Label');
+  const arg1Input = document.getElementById('batchRenameArg1');
+  const arg2Input = document.getElementById('batchRenameArg2');
+  if (!arg1Group || !arg2Group || !arg1Label || !arg2Label || !arg1Input || !arg2Input) return;
+
+  if (batchRenameMode === 'add_prefix') {
+    arg1Label.textContent = 'Prefix to add';
+    arg1Input.placeholder = 'e.g. mask_';
+    arg2Group.style.display = 'none';
+  } else if (batchRenameMode === 'remove_prefix') {
+    arg1Label.textContent = 'Prefix to remove';
+    arg1Input.placeholder = 'e.g. old_';
+    arg2Group.style.display = 'none';
+  } else if (batchRenameMode === 'replace_prefix') {
+    arg1Label.textContent = 'Current prefix';
+    arg1Input.placeholder = 'e.g. rock_';
+    arg2Label.textContent = 'New prefix';
+    arg2Input.placeholder = 'e.g. stone_';
+    arg2Group.style.display = 'flex';
+  } else if (batchRenameMode === 'add_suffix') {
+    arg1Label.textContent = 'Suffix to add';
+    arg1Input.placeholder = 'e.g. _v2';
+    arg2Group.style.display = 'none';
+  } else if (batchRenameMode === 'remove_suffix') {
+    arg1Label.textContent = 'Suffix to remove';
+    arg1Input.placeholder = 'e.g. _copy';
+    arg2Group.style.display = 'none';
+  } else {
+    arg1Label.textContent = 'Find text';
+    arg1Input.placeholder = 'e.g. moss';
+    arg2Label.textContent = 'Replace with';
+    arg2Input.placeholder = 'e.g. lichen';
+    arg2Group.style.display = 'flex';
+  }
+}
+
+async function applyBatchColorTransfer() {
+  const paths = Array.from(multiSelectedPaths);
+  if (paths.length === 0) {
+    alert('Select at least one texture first.');
+    return;
+  }
+
+  const donorPath = donorTexture ? donorTexture.path : document.getElementById('batchDonorSelect').value;
+  if (!donorPath) {
+    alert('Select a donor texture first.');
+    return;
+  }
+
+  if (batchTransferMode === 'overwrite') {
+    if (!confirm(`Overwrite ${paths.length} selected texture(s) with colors from "${donorPath}"? This cannot be undone.`)) {
+      return;
+    }
+  }
+
+  const affixVal = batchTransferMode === 'overwrite'
+    ? ''
+    : (document.getElementById('batchTransferAffix').value || '');
+
+  const res = await fetch('/api/batch-transfer-colors', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      paths,
+      palette_path: donorPath,
+      output_mode: batchTransferMode,
+      affix: affixVal,
+    }),
+  });
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+
+  paths.forEach((p) => invalidateTextureCache(p, batchTransferMode === 'overwrite'));
+  (data.processed || []).forEach((item) => invalidateTextureCache(item.new_path, true));
+
+  await loadTextures();
+
+  if (data.errors && data.errors.length > 0) {
+    alert(`Transferred ${data.processed.length} item(s), with some issues:\n${data.errors.join('\n')}`);
+  }
+}
+
+async function applyBatchRename() {
+  const selectedItems = Array.from(multiSelectedPaths);
+  if (selectedItems.length === 0) return;
+
+  const plan = buildBatchRenamePlan(selectedItems);
+  const changed = plan.filter((r) => r.changed);
+  if (changed.length === 0) return;
+  if (plan.some((r) => Boolean(r.collisionReason))) {
+    alert('Resolve filename collisions before applying batch rename.');
+    return;
+  }
+
+  const res = await fetch('/api/batch-rename', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      renames: changed.map((r) => ({ path: r.path, new_name: r.newName })),
+    }),
+  });
+  const data = await res.json();
+  if (data.error) {
+    const details = data.collisions ? `\n${data.collisions.join('\n')}` : '';
+    alert(`${data.error}${details}`);
+    return;
+  }
+
+  const renamedMap = new Map((data.renamed || []).map((r) => [r.old_path, r.new_path]));
+  const nextSelection = new Set();
+  selectedItems.forEach((p) => {
+    invalidateTextureCache(p, true);
+    const updatedPath = renamedMap.get(p) || p;
+    invalidateTextureCache(updatedPath, true);
+    nextSelection.add(updatedPath);
+  });
+  multiSelectedPaths = nextSelection;
+  batchRenameArg1 = '';
+  batchRenameArg2 = '';
+  updateMultiBanner();
+  await loadTextures();
+}
+
 async function renderInspector() {
   const panel = document.getElementById('inspectorPanel');
 
   if (multiSelectMode) {
     stopAnimationLoop();
     const selectedItems = Array.from(multiSelectedPaths);
+    const donorOptions = [
+      `<option value="" ${!donorTexture ? 'selected' : ''}>-- None (unselected) --</option>`,
+      ...allTextures.map((t) => {
+        const safePath = escapeHtml(t.path);
+        const selectedAttr = donorTexture && donorTexture.path === t.path ? 'selected' : '';
+        return `<option value="${safePath}" ${selectedAttr}>${safePath}</option>`;
+      }),
+    ].join('');
+
+    if (!batchAffixManual) {
+      batchTransferAffix = getDefaultBatchAffix(batchTransferMode, donorTexture);
+    }
+
     panel.innerHTML = `
-      <div class="batch-box">
-        <div class="section-title" style="margin-bottom:0; color:#6ee7b7;">Batch Actions (${selectedItems.length} textures)</div>
-        <div class="batch-list">
-          ${selectedItems.length
-            ? selectedItems.map((p) => `<div>&bull; ${escapeHtml(p)}</div>`).join('')
-            : '<div>No textures selected yet.</div>'}
+      <div class="batch-stack">
+        <div class="batch-box">
+          <div class="section-title" style="margin-bottom:0; color:#6ee7b7;">Batch Selection (${selectedItems.length} textures)</div>
+          <div class="batch-list">
+            ${selectedItems.length
+              ? selectedItems.map((p) => `<div>&bull; ${escapeHtml(p)}</div>`).join('')
+              : '<div>No textures selected yet.</div>'}
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label for="batchCategoryInput">Move all selected to category (subfolder)</label>
+            <input type="text" id="batchCategoryInput" placeholder="e.g. blocks or items/tools">
+          </div>
+          <button type="button" id="batchMoveBtn" style="width:100%" ${selectedItems.length === 0 ? 'disabled' : ''}>Move Selected Textures</button>
         </div>
-        <div class="form-group" style="margin-bottom:0;">
-          <label for="batchCategoryInput">Move all selected to category (subfolder)</label>
-          <input type="text" id="batchCategoryInput" placeholder="e.g. blocks or items/tools">
+
+        <div class="batch-section">
+          <div class="section-title" style="margin-bottom:0;">Batch Color Transfer</div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label for="batchDonorSelect">Donor texture (palette source)</label>
+            <select id="batchDonorSelect" style="width:100%">${donorOptions}</select>
+            <div class="inline-row" style="margin-top:6px;">
+              <button type="button" class="secondary ${isPickingDonor ? 'active-mode' : ''}" id="batchPickDonorBtn" style="flex:1">
+                ${isPickingDonor ? 'Picking...' : 'Pick from Grid'}
+              </button>
+              <button type="button" class="secondary" id="batchClearDonorBtn">Clear</button>
+            </div>
+            <div class="donor-tag ${donorTexture ? '' : 'none'}" id="batchDonorPathLabel" style="margin-top:6px;">
+              Donor: ${donorTexture ? escapeHtml(donorTexture.path) : 'none'}
+            </div>
+          </div>
+
+          <div class="form-group" style="margin-bottom:0;">
+            <label for="batchTransferMode">Output mode</label>
+            <select id="batchTransferMode" style="width:100%">
+              <option value="prefix" ${batchTransferMode === 'prefix' ? 'selected' : ''}>Create copies with prefix (e.g. arctic_moss0.png)</option>
+              <option value="suffix" ${batchTransferMode === 'suffix' ? 'selected' : ''}>Create copies with suffix (e.g. moss0_arctic.png)</option>
+              <option value="overwrite" ${batchTransferMode === 'overwrite' ? 'selected' : ''}>Overwrite original files</option>
+            </select>
+          </div>
+
+          <div class="form-group" id="batchAffixGroup" style="margin-bottom:0;">
+            <label for="batchTransferAffix">${batchTransferMode === 'prefix' ? 'Prefix text' : 'Suffix text'}</label>
+            <input type="text" id="batchTransferAffix" value="${escapeHtml(batchTransferAffix)}" placeholder="${batchTransferMode === 'prefix' ? 'e.g. arctic_' : 'e.g. _arctic'}">
+          </div>
+
+          <div class="helper-note" id="batchTransferPreview"></div>
+          <button type="button" id="batchTransferApplyBtn" style="width:100%" ${selectedItems.length === 0 || !donorTexture ? 'disabled' : ''}>
+            Transfer Colors to Selected (${selectedItems.length})
+          </button>
         </div>
-        <button type="button" id="batchMoveBtn" style="width:100%">Move Selected Textures</button>
+
+        <div class="batch-section">
+          <div class="section-title" style="margin-bottom:0;">Batch Rename</div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label for="batchRenameMode">Rename operation</label>
+            <select id="batchRenameMode" style="width:100%">
+              <option value="add_prefix" ${batchRenameMode === 'add_prefix' ? 'selected' : ''}>Add prefix (e.g. mask_moss)</option>
+              <option value="remove_prefix" ${batchRenameMode === 'remove_prefix' ? 'selected' : ''}>Remove prefix</option>
+              <option value="replace_prefix" ${batchRenameMode === 'replace_prefix' ? 'selected' : ''}>Replace prefix</option>
+              <option value="add_suffix" ${batchRenameMode === 'add_suffix' ? 'selected' : ''}>Add suffix</option>
+              <option value="remove_suffix" ${batchRenameMode === 'remove_suffix' ? 'selected' : ''}>Remove suffix</option>
+              <option value="find_replace" ${batchRenameMode === 'find_replace' ? 'selected' : ''}>Find &amp; replace</option>
+            </select>
+          </div>
+
+          <div class="form-group" id="batchRenameArg1Group" style="margin-bottom:0;">
+            <label id="batchRenameArg1Label" for="batchRenameArg1">Prefix to add</label>
+            <input type="text" id="batchRenameArg1" value="${escapeHtml(batchRenameArg1)}">
+          </div>
+
+          <div class="form-group" id="batchRenameArg2Group" style="margin-bottom:0; display:none;">
+            <label id="batchRenameArg2Label" for="batchRenameArg2">Replace with</label>
+            <input type="text" id="batchRenameArg2" value="${escapeHtml(batchRenameArg2)}">
+          </div>
+
+          <div class="rename-preview-list" id="batchRenamePreview"></div>
+          <button type="button" id="batchRenameApplyBtn" style="width:100%" disabled>Apply Batch Rename</button>
+        </div>
+
         <div class="danger-zone">
           <button type="button" class="danger" id="batchDeleteBtn" style="width:100%" ${selectedItems.length === 0 ? 'disabled' : ''}>
             Delete Selected Textures (${selectedItems.length})
@@ -742,8 +1243,46 @@ async function renderInspector() {
         </div>
       </div>
     `;
+
     document.getElementById('batchMoveBtn').onclick = applyBatchOrganization;
     document.getElementById('batchDeleteBtn').onclick = deleteSelectedBatch;
+    document.getElementById('batchDonorSelect').onchange = (e) => onDonorSelectChange(e.target.value);
+    document.getElementById('batchPickDonorBtn').onclick = () => setPickingDonor(!isPickingDonor);
+    document.getElementById('batchClearDonorBtn').onclick = clearDonorTexture;
+    document.getElementById('batchTransferMode').onchange = (e) => {
+      batchTransferMode = e.target.value;
+      batchAffixManual = false;
+      const affixLabel = document.querySelector('#batchAffixGroup label');
+      if (affixLabel) affixLabel.textContent = batchTransferMode === 'prefix' ? 'Prefix text' : 'Suffix text';
+      const affixInput = document.getElementById('batchTransferAffix');
+      if (affixInput) affixInput.placeholder = batchTransferMode === 'prefix' ? 'e.g. arctic_' : 'e.g. _arctic';
+      updateBatchTransferPreview();
+    };
+    document.getElementById('batchTransferAffix').oninput = (e) => {
+      batchAffixManual = true;
+      batchTransferAffix = e.target.value;
+      updateBatchTransferPreview();
+    };
+    document.getElementById('batchTransferApplyBtn').onclick = applyBatchColorTransfer;
+
+    document.getElementById('batchRenameMode').onchange = (e) => {
+      batchRenameMode = e.target.value;
+      syncBatchRenameInputs();
+      renderBatchRenamePreview();
+    };
+    document.getElementById('batchRenameArg1').oninput = (e) => {
+      batchRenameArg1 = e.target.value;
+      renderBatchRenamePreview();
+    };
+    document.getElementById('batchRenameArg2').oninput = (e) => {
+      batchRenameArg2 = e.target.value;
+      renderBatchRenamePreview();
+    };
+    document.getElementById('batchRenameApplyBtn').onclick = applyBatchRename;
+
+    updateBatchTransferPreview();
+    syncBatchRenameInputs();
+    renderBatchRenamePreview();
     return;
   }
 
@@ -784,12 +1323,19 @@ async function renderInspector() {
   const defaultSwapName = buildDefaultSuffixName(tex, 'swap');
   const defaultAdjName = buildDefaultSuffixName(tex, 'adj');
 
+  const isCurrentDonor = Boolean(donorTexture && donorTexture.path === tex.path);
+
   panel.innerHTML = `
     <div class="inspector-top">
-      <div style="font-size:13px; font-weight:700; color:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(tex.path)}">
+      <div style="font-size:13px; font-weight:700; color:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;" title="${escapeHtml(tex.path)}">
         ${escapeHtml(tex.name)}
       </div>
-      <button type="button" class="secondary" id="deselectBtn">Deselect</button>
+      <div class="inline-row">
+        <button type="button" class="secondary ${isCurrentDonor ? 'active-mode' : ''}" id="useAsDonorBtn" title="Set this texture as the active color transfer donor">
+          ${isCurrentDonor ? 'Active Donor' : 'Use as Donor'}
+        </button>
+        <button type="button" class="secondary" id="deselectBtn">Deselect</button>
+      </div>
     </div>
 
     <div>
@@ -922,6 +1468,7 @@ async function renderInspector() {
   `;
 
   document.getElementById('deselectBtn').onclick = deselectTexture;
+  document.getElementById('useAsDonorBtn').onclick = () => chooseDonorTexture(tex);
   document.getElementById('donorSelect').onchange = (e) => onDonorSelectChange(e.target.value);
   document.getElementById('pickDonorBtn').onclick = () => setPickingDonor(!isPickingDonor);
   document.getElementById('clearDonorBtn').onclick = clearDonorTexture;
@@ -1265,8 +1812,8 @@ function chooseDonorTexture(tex) {
   setPickingDonor(false);
   syncCardSelectionClasses();
 
-  const selectEl = document.getElementById('donorSelect');
-  const labelEl = document.getElementById('donorPathLabel');
+  const selectEl = document.getElementById('donorSelect') || document.getElementById('batchDonorSelect');
+  const labelEl = document.getElementById('donorPathLabel') || document.getElementById('batchDonorPathLabel');
   const copyInput = document.getElementById('copyNameInput');
   if (selectEl) selectEl.value = tex.path;
   if (labelEl) {
@@ -1275,6 +1822,23 @@ function chooseDonorTexture(tex) {
   }
   if (copyInput && selectedTexture) {
     copyInput.value = buildDefaultCopyName(selectedTexture, donorTexture);
+  }
+
+  const useBtn = document.getElementById('useAsDonorBtn');
+  if (useBtn && selectedTexture) {
+    const isSelf = selectedTexture.path === tex.path;
+    useBtn.classList.toggle('active-mode', isSelf);
+    useBtn.textContent = isSelf ? 'Active Donor' : 'Use as Donor';
+  }
+
+  if (multiSelectMode) {
+    if (!batchAffixManual) {
+      batchTransferAffix = getDefaultBatchAffix(batchTransferMode, donorTexture);
+    }
+    const batchApplyBtn = document.getElementById('batchTransferApplyBtn');
+    if (batchApplyBtn) batchApplyBtn.disabled = multiSelectedPaths.size === 0;
+    updateBatchTransferPreview();
+    return;
   }
 
   updateColorPreview();
@@ -1287,18 +1851,7 @@ function onDonorSelectChange(newPath) {
   }
   const found = allTextures.find((t) => t.path === newPath);
   if (found) {
-    donorTexture = found;
-    const labelEl = document.getElementById('donorPathLabel');
-    const copyInput = document.getElementById('copyNameInput');
-    if (labelEl) {
-      labelEl.textContent = `Donor: ${found.path}`;
-      labelEl.classList.remove('none');
-    }
-    if (copyInput && selectedTexture) {
-      copyInput.value = buildDefaultCopyName(selectedTexture, donorTexture);
-    }
-    syncCardSelectionClasses();
-    updateColorPreview();
+    chooseDonorTexture(found);
   }
 }
 
@@ -1530,6 +2083,8 @@ document.getElementById('searchInput').addEventListener('input', () => {
   saveState();
   rebuildGrid();
 });
+document.getElementById('openFolderBtn').addEventListener('click', openFolderPicker);
+document.getElementById('resetFolderBtn').addEventListener('click', resetToDefaultFolder);
 document.getElementById('categoryFilterBtn').addEventListener('click', toggleCategoryDropdown);
 document.getElementById('groupPrefixBtn').addEventListener('click', togglePrefixGrouping);
 document.getElementById('multiSelectBtn').addEventListener('click', () => toggleMultiSelectMode());

@@ -50,6 +50,9 @@ header {
 }
 
 .brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-weight: 700;
   font-size: 16px;
   letter-spacing: 0.5px;
@@ -57,11 +60,20 @@ header {
   white-space: nowrap;
 }
 
+.brand-logo {
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
+  image-rendering: pixelated;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
 .controls {
   display: flex;
   gap: 8px;
   flex: 1;
-  max-width: 980px;
+  max-width: 1120px;
   align-items: center;
 }
 
@@ -240,6 +252,25 @@ main {
   justify-content: space-between;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--border);
+  gap: 10px;
+}
+
+.prefix-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.prefix-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.section-select-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 5px;
 }
 
 .prefix-title {
@@ -657,4 +688,65 @@ label {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.batch-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.batch-section {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rename-preview-list {
+  max-height: 170px;
+  overflow-y: auto;
+  background: #121214;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+}
+
+.rename-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.rename-row.changed {
+  color: #93c5fd;
+}
+
+.rename-row.collision {
+  color: #fca5a5;
+}
+
+.badge-collision {
+  background: rgba(239, 68, 68, 0.2);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
