@@ -399,11 +399,11 @@ aside {
   max-width: 55vw;
   background: var(--panel);
   border-left: 1px solid var(--border);
-  padding: 20px;
+  padding: 16px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 10px;
 }
 
 .inspector-top {
@@ -411,6 +411,7 @@ aside {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  padding-bottom: 6px;
 }
 
 .empty-state {
@@ -749,4 +750,261 @@ label {
 button:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+/* Preview pixel-picking indicator */
+.single-preview.preview-pick-active {
+  cursor: crosshair;
+  border-color: var(--donor);
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.45);
+}
+
+.mini-palette {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.mini-swatch {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  cursor: pointer;
+}
+
+.mini-swatch:hover {
+  transform: scale(1.1);
+  border-color: #fff;
+}
+
+/* Pixel Art Editor Modal */
+.editor-modal {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(10, 10, 12, 0.84);
+  backdrop-filter: blur(4px);
+  padding: 10px;
+}
+
+.editor-modal.open {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.editor-shell {
+  width: 96vw;
+  height: 95vh;
+  max-width: 1760px;
+  max-height: 1100px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+
+.editor-topbar {
+  padding: 10px 16px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.editor-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 176px 1fr 276px;
+  overflow: hidden;
+}
+
+/* Unified Icon System */
+.ui-icon {
+  display: inline-block;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
+.btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.search-wrap .search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.search-wrap input {
+  width: 100%;
+  padding-left: 32px;
+}
+
+/* Collapsible Accordion Sections */
+.accordion-section {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.accordion-header {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 13px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  user-select: none;
+  transition: background 0.12s;
+}
+
+.accordion-header::-webkit-details-marker {
+  display: none;
+}
+
+.accordion-header:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.accordion-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.accordion-header-left .ui-icon {
+  color: var(--muted);
+}
+
+.accordion-section[open] > .accordion-header .accordion-header-left .ui-icon {
+  color: var(--accent);
+}
+
+.accordion-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.accordion-badge {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+.accordion-chevron {
+  color: var(--muted);
+  transition: transform 0.16s ease;
+}
+
+.accordion-section[open] > .accordion-header .accordion-chevron {
+  transform: rotate(180deg);
+}
+
+.accordion-body {
+  padding: 12px 13px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.accordion-section.danger-accordion {
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.accordion-section.danger-accordion > .accordion-header {
+  color: #fca5a5;
+}
+
+.accordion-section.danger-accordion > .accordion-header .accordion-header-left .ui-icon {
+  color: #f87171;
+}
+
+.editor-tools {
+  background: var(--panel-2);
+  border-right: 1px solid var(--border);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.editor-tool-btn {
+  text-align: left;
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+.editor-tool-btn.active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.editor-stage {
+  background: #0e0e10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  padding: 20px;
+}
+
+.editor-stage canvas {
+  border: 1px solid #3f3f46;
+  image-rendering: pixelated;
+  cursor: crosshair;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
+}
+
+.editor-sidebar {
+  background: var(--panel-2);
+  border-left: 1px solid var(--border);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.editor-footer {
+  padding: 8px 16px;
+  background: var(--panel-2);
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }

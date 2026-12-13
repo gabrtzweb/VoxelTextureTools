@@ -2,7 +2,24 @@
 
 A lightweight web-based studio for browsing, inspecting, organizing, recoloring, and editing pixel-art voxel textures.
 
-![VoxelTextureTools Screenshot](screenshot.png)
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="screenshot.png">
+        <img src="screenshot.png" alt="VoxelTextureTools Texture Grid and Inspector" width="420" />
+      </a>
+      <br />
+      <sub><strong>Texture Grid &amp; Accordion Inspector</strong></sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="screenshot_editor.png">
+        <img src="screenshot_editor.png" alt="VoxelTextureTools Built-in Pixel Art Editor" width="420" />
+      </a>
+      <br />
+      <sub><strong>Built-in Pixel Art Editor</strong></sub>
+    </td>
+  </tr>
+</table>
 
 ## Features
 
@@ -17,6 +34,8 @@ A lightweight web-based studio for browsing, inspecting, organizing, recoloring,
   - **Batch Rename**: Add, remove, or replace prefixes, add or remove suffixes, or find-and-replace across selected filenames with a live before/after preview and collision detection.
   - **Batch Move & Batch Delete**: Move selected textures to a category subfolder or delete them with confirmation prompts.
 - **Quick Single-Color Swap & Color Adjustments**: Click any swatch in the detected palette to swap all matching pixels, or adjust Hue, Saturation, Brightness, and Contrast with live side-by-side preview.
+- **Built-in Pixel Art Editor**: Click **Edit Pixels** in the inspector to open a grid-aligned canvas editor with Pencil (1–3px), Eraser, Eyedropper, Paint Bucket (with tolerance), Line, and Rectangle tools, 1px grid toggle, animation frame/strip selector, palette + recent swatches, Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), and Save Copy / Overwrite.
+- **Background Color Remover**: Pick a background color from the detected palette or directly from the texture preview, choose **Flood fill from edges** or **Global color match** with adjustable tolerance and live checkerboard preview, or run **Batch Remove Background** in Multi-Select mode.
 
 ## Project Structure
 
@@ -32,6 +51,7 @@ VoxelTextureTools/
 │   ├── index.html          # Main HTML shell
 │   ├── styles.css          # Application styles
 │   ├── app.js              # Frontend state, grid, inspector, and API calls
+│   ├── editor.js           # Built-in HTML5 Canvas pixel art editor modal
 │   ├── logo.png            # Header logo
 │   └── favicon.png         # Browser tab icon
 └── textures/               # Default local PNG texture library (ignored by git)

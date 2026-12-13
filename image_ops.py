@@ -1,4 +1,5 @@
 import base64
+from collections import deque
 from io import BytesIO
 from pathlib import Path
 import re
@@ -235,3 +236,119 @@ def compute_adjusted_image(
     rgb_u8 = np.clip(np.rint(rgb * 255.0), 0, 255).astype(np.uint8)
     result_arr[alpha_mask, :3] = rgb_u8
     return Image.fromarray(result_arr)
+
+
+def decode_data_url_image(data_url: str) -> Image.Image:
+    """Decode a base64 PNG data URL into an RGBA PIL Image."""
+    raw = (data_url or "").strip()
+    prefix = "data:image/png;base64,"
+    if not raw.startswith(prefix):
+        raise ValueError("Invalid PNG data URL")
+
+    b64_payload = raw[len(prefix):]
+    if not b64_payload:
+        raise ValueError("Empty image payload")
+
+    try:
+        binary = base64.b64decode(b64_payload, validate=True)
+        with Image.open(BytesIO(binary)) as img:
+            rgba = img.convert("RGBA")
+            rgba.load()
+    except Exception as exc:
+        raise ValueError(f"Invalid PNG image data: {exc}") from exc
+
+    if rgba.width <= 0 or rgba.height <= 0:
+        raise ValueError("Image dimensions must be positive")
+    return rgba
+
+
+def detect_border_bg_hex(image_path: Path) -> str | None:
+    """Detect the most frequent visible RGB color along the image borders."""
+    with Image.open(image_path) as src:
+        arr = np.array(src.convert("RGBA"))
+
+    height, width = arr.shape[:2]
+    if height == 0 or width == 0:
+        return None
+
+    border_mask = np.zeros((height, width), dtype=bool)
+    border_mask[0, :] = True
+    border_mask[-1, :] = True
+    border_mask[:, 0] = True
+    border_mask[:, -1] = True
+
+    visible_border = arr[border_mask & (arr[:, :, 3] > 0)][:, :3]
+    if len(visible_border) == 0:
+        return None
+
+    unique_colors, counts = np.unique(visible_border, axis=0, return_counts=True)
+    r, g, b = unique_colors[int(np.argmax(counts))]
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def compute_background_removed_image(
+    image_path: Path,
+    bg_hex: str,
+    mode: str = "flood",
+    tolerance: int = 0,
+) -> tuple[Image.Image, int]:
+    """Remove background pixels via edge flood-fill or global color match."""
+    br, bg, bb = parse_hex_color(bg_hex)
+    clean_mode = (mode or "flood").strip().lower()
+    if clean_mode not in {"flood", "global"}:
+        raise ValueError("Background removal mode must be 'flood' or 'global'")
+
+    tol = max(0, min(255, int(tolerance)))
+
+    with Image.open(image_path) as src:
+        arr = np.array(src.convert("RGBA"))
+
+    height, width = arr.shape[:2]
+    rgb_i16 = arr[:, :, :3].astype(np.int16)
+    color_match = (
+        (arr[:, :, 3] > 0)
+        & (np.abs(rgb_i16[:, :, 0] - br) <= tol)
+        & (np.abs(rgb_i16[:, :, 1] - bg) <= tol)
+        & (np.abs(rgb_i16[:, :, 2] - bb) <= tol)
+    )
+
+    if clean_mode == "global":
+        remove_mask = color_match
+    else:
+        remove_mask = np.zeros((height, width), dtype=bool)
+        queue: deque[tuple[int, int]] = deque()
+
+        for x in range(width):
+            if color_match[0, x] and not remove_mask[0, x]:
+                remove_mask[0, x] = True
+                queue.append((0, x))
+            if height > 1 and color_match[height - 1, x] and not remove_mask[height - 1, x]:
+                remove_mask[height - 1, x] = True
+                queue.append((height - 1, x))
+
+        for y in range(1, height - 1):
+            if color_match[y, 0] and not remove_mask[y, 0]:
+                remove_mask[y, 0] = True
+                queue.append((y, 0))
+            if width > 1 and color_match[y, width - 1] and not remove_mask[y, width - 1]:
+                remove_mask[y, width - 1] = True
+                queue.append((y, width - 1))
+
+        while queue:
+            cy, cx = queue.popleft()
+            if cy > 0 and color_match[cy - 1, cx] and not remove_mask[cy - 1, cx]:
+                remove_mask[cy - 1, cx] = True
+                queue.append((cy - 1, cx))
+            if cy + 1 < height and color_match[cy + 1, cx] and not remove_mask[cy + 1, cx]:
+                remove_mask[cy + 1, cx] = True
+                queue.append((cy + 1, cx))
+            if cx > 0 and color_match[cy, cx - 1] and not remove_mask[cy, cx - 1]:
+                remove_mask[cy, cx - 1] = True
+                queue.append((cy, cx - 1))
+            if cx + 1 < width and color_match[cy, cx + 1] and not remove_mask[cy, cx + 1]:
+                remove_mask[cy, cx + 1] = True
+                queue.append((cy, cx + 1))
+
+    result_arr = arr.copy()
+    result_arr[remove_mask] = [0, 0, 0, 0]
+    return Image.fromarray(result_arr), int(remove_mask.sum())

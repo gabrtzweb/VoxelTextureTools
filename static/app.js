@@ -30,6 +30,62 @@ let swapDebounceTimer = null;
 let adjState = { hue: 0, saturation: 100, brightness: 100, contrast: 100 };
 let adjDebounceTimer = null;
 
+let bgRemoveColor = '#ffffff';
+let bgRemoveMode = 'flood';
+let bgRemoveTolerance = 0;
+let bgRemoveColorInitialized = false;
+let isPickingBgPixel = false;
+let bgDebounceTimer = null;
+
+let batchBgAuto = true;
+let batchBgColor = '#ffffff';
+let batchBgMode = 'flood';
+let batchBgTolerance = 0;
+let batchBgSaveAsNew = true;
+let batchBgSuffix = '_nobg';
+
+const openInspectorSections = new Set(['preview', 'organize']);
+const openBatchSections = new Set(['batch-organize']);
+
+function ic(name, size = 14, className = '') {
+  return window.Icons ? window.Icons.svg(name, size, className) : '';
+}
+
+function renderAccordion(id, title, iconName, contentHtml, isOpen, extraClass = '', badge = '') {
+  const badgeHtml = badge !== '' ? `<span class="accordion-badge">${escapeHtml(badge)}</span>` : '';
+  return `
+    <details class="accordion-section ${extraClass}" data-section="${escapeHtml(id)}" ${isOpen ? 'open' : ''}>
+      <summary class="accordion-header">
+        <span class="accordion-header-left">
+          ${ic(iconName, 15)}
+          <span>${escapeHtml(title)}</span>
+        </span>
+        <span class="accordion-header-right">
+          ${badgeHtml}
+          ${ic('chevron-down', 15, 'accordion-chevron')}
+        </span>
+      </summary>
+      <div class="accordion-body">
+        ${contentHtml}
+      </div>
+    </details>
+  `;
+}
+
+function bindAccordionState(container, stateSet) {
+  container.querySelectorAll('details.accordion-section').forEach((detailsEl) => {
+    detailsEl.addEventListener('toggle', () => {
+      const key = detailsEl.dataset.section;
+      if (!key) return;
+      if (detailsEl.open) {
+        stateSet.add(key);
+      } else {
+        stateSet.delete(key);
+      }
+    });
+  });
+}
+
 const inspectCache = new Map();
 const imageCache = new Map();
 const textureVersions = new Map();
@@ -71,6 +127,11 @@ function resetEditToolsState() {
   swapSourceColor = null;
   swapTargetColor = '#ffffff';
   adjState = { hue: 0, saturation: 100, brightness: 100, contrast: 100 };
+  bgRemoveColor = '#ffffff';
+  bgRemoveMode = 'flood';
+  bgRemoveTolerance = 0;
+  bgRemoveColorInitialized = false;
+  isPickingBgPixel = false;
   if (swapDebounceTimer) {
     clearTimeout(swapDebounceTimer);
     swapDebounceTimer = null;
@@ -78,6 +139,10 @@ function resetEditToolsState() {
   if (adjDebounceTimer) {
     clearTimeout(adjDebounceTimer);
     adjDebounceTimer = null;
+  }
+  if (bgDebounceTimer) {
+    clearTimeout(bgDebounceTimer);
+    bgDebounceTimer = null;
   }
 }
 
@@ -109,7 +174,9 @@ function saveState() {
 function updateGroupPrefixButton() {
   const btn = document.getElementById('groupPrefixBtn');
   if (!btn) return;
-  btn.textContent = groupByPrefix ? 'Group: Prefix' : 'Group: Flat';
+  const iconName = groupByPrefix ? 'layers' : 'layout-grid';
+  const label = groupByPrefix ? 'Group: Prefix' : 'Group: Flat';
+  btn.innerHTML = `${ic(iconName, 14)}<span>${label}</span>`;
   btn.classList.toggle('active-toggle', groupByPrefix);
 }
 
@@ -273,13 +340,14 @@ function renderCategoryDropdown() {
 }
 
 function updateCategoryButtonLabel() {
-  const btn = document.getElementById('categoryFilterBtn');
+  const labelEl = document.getElementById('categoryFilterLabel') || document.getElementById('categoryFilterBtn');
+  if (!labelEl) return;
   if (allSelected || selectedCategories.size === allCategories.length) {
-    btn.textContent = 'Categories (All)';
+    labelEl.textContent = 'Categories (All)';
   } else if (selectedCategories.size === 0) {
-    btn.textContent = 'Categories (None)';
+    labelEl.textContent = 'Categories (None)';
   } else {
-    btn.textContent = `Categories (${selectedCategories.size})`;
+    labelEl.textContent = `Categories (${selectedCategories.size})`;
   }
 }
 
@@ -354,7 +422,7 @@ function setPickingDonor(active) {
   const btn = document.getElementById('pickDonorBtn') || document.getElementById('batchPickDonorBtn');
   if (btn) {
     btn.classList.toggle('active-mode', active);
-    btn.textContent = active ? 'Picking...' : 'Pick from Grid';
+    btn.innerHTML = `${ic('pipette', 14)}<span>${active ? 'Picking...' : 'Pick from Grid'}</span>`;
   }
 }
 
@@ -378,7 +446,7 @@ function clearDonorTexture() {
   const useBtn = document.getElementById('useAsDonorBtn');
   if (useBtn) {
     useBtn.classList.remove('active-mode');
-    useBtn.textContent = 'Use as Donor';
+    useBtn.innerHTML = `${ic('pipette', 14)}<span>Use as Donor</span>`;
   }
   if (multiSelectMode) {
     if (!batchAffixManual) {
@@ -765,7 +833,10 @@ function setupAnimatedPreview(tex, imgElement) {
 
 function updatePlayButton() {
   const btn = document.getElementById('toggleAnimBtn');
-  if (btn) btn.textContent = animPlaying ? 'Pause' : 'Play';
+  if (!btn) return;
+  btn.innerHTML = animPlaying
+    ? `${ic('pause', 14)}<span>Pause</span>`
+    : `${ic('play', 14)}<span>Play</span>`;
 }
 
 async function getTexturePalette(path) {
@@ -1137,6 +1208,52 @@ async function applyBatchRename() {
   await loadTextures();
 }
 
+async function applyBatchRemoveBg() {
+  const paths = Array.from(multiSelectedPaths);
+  if (paths.length === 0) {
+    alert('Select at least one texture first.');
+    return;
+  }
+
+  if (!batchBgAuto && !/^#[0-9a-fA-F]{6}$/.test(batchBgColor.trim())) {
+    alert('Enter a valid hex color such as #ffffff.');
+    return;
+  }
+
+  if (!batchBgSaveAsNew) {
+    if (!confirm(`Overwrite ${paths.length} selected texture(s) with background removed? This cannot be undone.`)) {
+      return;
+    }
+  }
+
+  const res = await fetch('/api/batch-remove-bg', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      paths,
+      bg_color: batchBgAuto ? 'auto' : batchBgColor.trim(),
+      mode: batchBgMode,
+      tolerance: batchBgTolerance,
+      save_as_new: batchBgSaveAsNew,
+      suffix: batchBgSuffix || '_nobg',
+    }),
+  });
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+
+  paths.forEach((p) => invalidateTextureCache(p, !batchBgSaveAsNew));
+  (data.processed || []).forEach((item) => invalidateTextureCache(item.new_path, true));
+
+  await loadTextures();
+
+  if (data.errors && data.errors.length > 0) {
+    alert(`Processed ${data.processed.length} item(s), with some issues:\n${data.errors.join('\n')}`);
+  }
+}
+
 async function renderInspector() {
   const panel = document.getElementById('inspectorPanel');
 
@@ -1156,93 +1273,133 @@ async function renderInspector() {
       batchTransferAffix = getDefaultBatchAffix(batchTransferMode, donorTexture);
     }
 
-    panel.innerHTML = `
-      <div class="batch-stack">
-        <div class="batch-box">
-          <div class="section-title" style="margin-bottom:0; color:#6ee7b7;">Batch Selection (${selectedItems.length} textures)</div>
-          <div class="batch-list">
-            ${selectedItems.length
-              ? selectedItems.map((p) => `<div>&bull; ${escapeHtml(p)}</div>`).join('')
-              : '<div>No textures selected yet.</div>'}
-          </div>
-          <div class="form-group" style="margin-bottom:0;">
-            <label for="batchCategoryInput">Move all selected to category (subfolder)</label>
-            <input type="text" id="batchCategoryInput" placeholder="e.g. blocks or items/tools">
-          </div>
-          <button type="button" id="batchMoveBtn" style="width:100%" ${selectedItems.length === 0 ? 'disabled' : ''}>Move Selected Textures</button>
-        </div>
+    const organizeBatchHtml = `
+      <div class="batch-list">
+        ${selectedItems.length
+          ? selectedItems.map((p) => `<div>&bull; ${escapeHtml(p)}</div>`).join('')
+          : '<div>No textures selected yet.</div>'}
+      </div>
+      <div class="form-group" style="margin-bottom:0;">
+        <label for="batchCategoryInput">Move all selected to category (subfolder)</label>
+        <input type="text" id="batchCategoryInput" placeholder="e.g. blocks or items/tools">
+      </div>
+      <button type="button" class="btn-icon" id="batchMoveBtn" style="width:100%" ${selectedItems.length === 0 ? 'disabled' : ''}>
+        ${ic('folder-input', 14)}<span>Move Selected Textures</span>
+      </button>
+    `;
 
-        <div class="batch-section">
-          <div class="section-title" style="margin-bottom:0;">Batch Color Transfer</div>
-          <div class="form-group" style="margin-bottom:0;">
-            <label for="batchDonorSelect">Donor texture (palette source)</label>
-            <select id="batchDonorSelect" style="width:100%">${donorOptions}</select>
-            <div class="inline-row" style="margin-top:6px;">
-              <button type="button" class="secondary ${isPickingDonor ? 'active-mode' : ''}" id="batchPickDonorBtn" style="flex:1">
-                ${isPickingDonor ? 'Picking...' : 'Pick from Grid'}
-              </button>
-              <button type="button" class="secondary" id="batchClearDonorBtn">Clear</button>
-            </div>
-            <div class="donor-tag ${donorTexture ? '' : 'none'}" id="batchDonorPathLabel" style="margin-top:6px;">
-              Donor: ${donorTexture ? escapeHtml(donorTexture.path) : 'none'}
-            </div>
-          </div>
-
-          <div class="form-group" style="margin-bottom:0;">
-            <label for="batchTransferMode">Output mode</label>
-            <select id="batchTransferMode" style="width:100%">
-              <option value="prefix" ${batchTransferMode === 'prefix' ? 'selected' : ''}>Create copies with prefix (e.g. arctic_moss0.png)</option>
-              <option value="suffix" ${batchTransferMode === 'suffix' ? 'selected' : ''}>Create copies with suffix (e.g. moss0_arctic.png)</option>
-              <option value="overwrite" ${batchTransferMode === 'overwrite' ? 'selected' : ''}>Overwrite original files</option>
-            </select>
-          </div>
-
-          <div class="form-group" id="batchAffixGroup" style="margin-bottom:0;">
-            <label for="batchTransferAffix">${batchTransferMode === 'prefix' ? 'Prefix text' : 'Suffix text'}</label>
-            <input type="text" id="batchTransferAffix" value="${escapeHtml(batchTransferAffix)}" placeholder="${batchTransferMode === 'prefix' ? 'e.g. arctic_' : 'e.g. _arctic'}">
-          </div>
-
-          <div class="helper-note" id="batchTransferPreview"></div>
-          <button type="button" id="batchTransferApplyBtn" style="width:100%" ${selectedItems.length === 0 || !donorTexture ? 'disabled' : ''}>
-            Transfer Colors to Selected (${selectedItems.length})
+    const batchTransferHtml = `
+      <div class="form-group" style="margin-bottom:0;">
+        <label for="batchDonorSelect">Donor texture (palette source)</label>
+        <select id="batchDonorSelect" style="width:100%">${donorOptions}</select>
+        <div class="inline-row" style="margin-top:6px;">
+          <button type="button" class="secondary btn-icon ${isPickingDonor ? 'active-mode' : ''}" id="batchPickDonorBtn" style="flex:1">
+            ${ic('pipette', 14)}<span>${isPickingDonor ? 'Picking...' : 'Pick from Grid'}</span>
+          </button>
+          <button type="button" class="secondary btn-icon" id="batchClearDonorBtn">
+            ${ic('x', 14)}<span>Clear</span>
           </button>
         </div>
-
-        <div class="batch-section">
-          <div class="section-title" style="margin-bottom:0;">Batch Rename</div>
-          <div class="form-group" style="margin-bottom:0;">
-            <label for="batchRenameMode">Rename operation</label>
-            <select id="batchRenameMode" style="width:100%">
-              <option value="add_prefix" ${batchRenameMode === 'add_prefix' ? 'selected' : ''}>Add prefix (e.g. mask_moss)</option>
-              <option value="remove_prefix" ${batchRenameMode === 'remove_prefix' ? 'selected' : ''}>Remove prefix</option>
-              <option value="replace_prefix" ${batchRenameMode === 'replace_prefix' ? 'selected' : ''}>Replace prefix</option>
-              <option value="add_suffix" ${batchRenameMode === 'add_suffix' ? 'selected' : ''}>Add suffix</option>
-              <option value="remove_suffix" ${batchRenameMode === 'remove_suffix' ? 'selected' : ''}>Remove suffix</option>
-              <option value="find_replace" ${batchRenameMode === 'find_replace' ? 'selected' : ''}>Find &amp; replace</option>
-            </select>
-          </div>
-
-          <div class="form-group" id="batchRenameArg1Group" style="margin-bottom:0;">
-            <label id="batchRenameArg1Label" for="batchRenameArg1">Prefix to add</label>
-            <input type="text" id="batchRenameArg1" value="${escapeHtml(batchRenameArg1)}">
-          </div>
-
-          <div class="form-group" id="batchRenameArg2Group" style="margin-bottom:0; display:none;">
-            <label id="batchRenameArg2Label" for="batchRenameArg2">Replace with</label>
-            <input type="text" id="batchRenameArg2" value="${escapeHtml(batchRenameArg2)}">
-          </div>
-
-          <div class="rename-preview-list" id="batchRenamePreview"></div>
-          <button type="button" id="batchRenameApplyBtn" style="width:100%" disabled>Apply Batch Rename</button>
-        </div>
-
-        <div class="danger-zone">
-          <button type="button" class="danger" id="batchDeleteBtn" style="width:100%" ${selectedItems.length === 0 ? 'disabled' : ''}>
-            Delete Selected Textures (${selectedItems.length})
-          </button>
+        <div class="donor-tag ${donorTexture ? '' : 'none'}" id="batchDonorPathLabel" style="margin-top:6px;">
+          Donor: ${donorTexture ? escapeHtml(donorTexture.path) : 'none'}
         </div>
       </div>
+
+      <div class="form-group" style="margin-bottom:0;">
+        <label for="batchTransferMode">Output mode</label>
+        <select id="batchTransferMode" style="width:100%">
+          <option value="prefix" ${batchTransferMode === 'prefix' ? 'selected' : ''}>Create copies with prefix (e.g. arctic_moss0.png)</option>
+          <option value="suffix" ${batchTransferMode === 'suffix' ? 'selected' : ''}>Create copies with suffix (e.g. moss0_arctic.png)</option>
+          <option value="overwrite" ${batchTransferMode === 'overwrite' ? 'selected' : ''}>Overwrite original files</option>
+        </select>
+      </div>
+
+      <div class="form-group" id="batchAffixGroup" style="margin-bottom:0;">
+        <label for="batchTransferAffix">${batchTransferMode === 'prefix' ? 'Prefix text' : 'Suffix text'}</label>
+        <input type="text" id="batchTransferAffix" value="${escapeHtml(batchTransferAffix)}" placeholder="${batchTransferMode === 'prefix' ? 'e.g. arctic_' : 'e.g. _arctic'}">
+      </div>
+
+      <div class="helper-note" id="batchTransferPreview"></div>
+      <button type="button" class="btn-icon" id="batchTransferApplyBtn" style="width:100%" ${selectedItems.length === 0 || !donorTexture ? 'disabled' : ''}>
+        ${ic('arrow-left-right', 14)}<span>Transfer Colors to Selected (${selectedItems.length})</span>
+      </button>
     `;
+
+    const batchRenameHtml = `
+      <div class="form-group" style="margin-bottom:0;">
+        <label for="batchRenameMode">Rename operation</label>
+        <select id="batchRenameMode" style="width:100%">
+          <option value="add_prefix" ${batchRenameMode === 'add_prefix' ? 'selected' : ''}>Add prefix (e.g. mask_moss)</option>
+          <option value="remove_prefix" ${batchRenameMode === 'remove_prefix' ? 'selected' : ''}>Remove prefix</option>
+          <option value="replace_prefix" ${batchRenameMode === 'replace_prefix' ? 'selected' : ''}>Replace prefix</option>
+          <option value="add_suffix" ${batchRenameMode === 'add_suffix' ? 'selected' : ''}>Add suffix</option>
+          <option value="remove_suffix" ${batchRenameMode === 'remove_suffix' ? 'selected' : ''}>Remove suffix</option>
+          <option value="find_replace" ${batchRenameMode === 'find_replace' ? 'selected' : ''}>Find &amp; replace</option>
+        </select>
+      </div>
+
+      <div class="form-group" id="batchRenameArg1Group" style="margin-bottom:0;">
+        <label id="batchRenameArg1Label" for="batchRenameArg1">Prefix to add</label>
+        <input type="text" id="batchRenameArg1" value="${escapeHtml(batchRenameArg1)}">
+      </div>
+
+      <div class="form-group" id="batchRenameArg2Group" style="margin-bottom:0; display:none;">
+        <label id="batchRenameArg2Label" for="batchRenameArg2">Replace with</label>
+        <input type="text" id="batchRenameArg2" value="${escapeHtml(batchRenameArg2)}">
+      </div>
+
+      <div class="rename-preview-list" id="batchRenamePreview"></div>
+      <button type="button" class="btn-icon" id="batchRenameApplyBtn" style="width:100%" disabled>
+        ${ic('text-cursor-input', 14)}<span>Apply Batch Rename</span>
+      </button>
+    `;
+
+    const batchRemoveBgHtml = `
+      <label class="check-item" style="padding:2px 0;">
+        <input type="checkbox" id="batchBgAutoCheck" ${batchBgAuto ? 'checked' : ''}>
+        <span>Auto-detect border color per texture</span>
+      </label>
+      <div class="color-picker-row" id="batchBgCustomRow" style="display:${batchBgAuto ? 'none' : 'flex'};">
+        <input type="color" id="batchBgPicker" value="${escapeHtml(batchBgColor)}">
+        <input type="text" id="batchBgHex" value="${escapeHtml(batchBgColor)}" maxlength="7" style="width:92px;">
+      </div>
+      <div class="form-group" style="margin-bottom:0;">
+        <label for="batchBgMode">Removal mode</label>
+        <select id="batchBgMode" style="width:100%">
+          <option value="flood" ${batchBgMode === 'flood' ? 'selected' : ''}>Flood fill from edges (keep interior details)</option>
+          <option value="global" ${batchBgMode === 'global' ? 'selected' : ''}>Global color match (all matching pixels)</option>
+        </select>
+      </div>
+      <div class="slider-row">
+        <label for="batchBgTol">Tolerance</label>
+        <input type="range" id="batchBgTol" min="0" max="100" step="1" value="${batchBgTolerance}">
+        <span class="slider-value" id="batchBgTolVal">${batchBgTolerance}</span>
+      </div>
+      <label class="check-item" style="padding:2px 0;">
+        <input type="checkbox" id="batchBgCopyCheck" ${batchBgSaveAsNew ? 'checked' : ''}>
+        <span>Save as copies (suffix: _nobg)</span>
+      </label>
+      <button type="button" class="btn-icon" id="batchBgApplyBtn" style="width:100%" ${selectedItems.length === 0 ? 'disabled' : ''}>
+        ${ic('eraser', 14)}<span>Remove Background on Selected (${selectedItems.length})</span>
+      </button>
+    `;
+
+    const batchDeleteHtml = `
+      <button type="button" class="danger btn-icon" id="batchDeleteBtn" style="width:100%" ${selectedItems.length === 0 ? 'disabled' : ''}>
+        ${ic('trash-2', 14)}<span>Delete Selected Textures (${selectedItems.length})</span>
+      </button>
+    `;
+
+    panel.innerHTML = `
+      <div class="batch-stack">
+        ${renderAccordion('batch-organize', 'Organize Files', 'folder-input', organizeBatchHtml, openBatchSections.has('batch-organize'), '', `${selectedItems.length} selected`)}
+        ${renderAccordion('batch-transfer', 'Batch Color Transfer', 'arrow-left-right', batchTransferHtml, openBatchSections.has('batch-transfer'))}
+        ${renderAccordion('batch-rename', 'Batch Rename', 'text-cursor-input', batchRenameHtml, openBatchSections.has('batch-rename'))}
+        ${renderAccordion('batch-remove-bg', 'Batch Remove Background', 'eraser', batchRemoveBgHtml, openBatchSections.has('batch-remove-bg'))}
+        ${renderAccordion('batch-delete', 'Delete Selected', 'trash-2', batchDeleteHtml, openBatchSections.has('batch-delete'), 'danger-accordion')}
+      </div>
+    `;
+    bindAccordionState(panel, openBatchSections);
 
     document.getElementById('batchMoveBtn').onclick = applyBatchOrganization;
     document.getElementById('batchDeleteBtn').onclick = deleteSelectedBatch;
@@ -1279,6 +1436,33 @@ async function renderInspector() {
       renderBatchRenamePreview();
     };
     document.getElementById('batchRenameApplyBtn').onclick = applyBatchRename;
+
+    document.getElementById('batchBgAutoCheck').onchange = (e) => {
+      batchBgAuto = e.target.checked;
+      document.getElementById('batchBgCustomRow').style.display = batchBgAuto ? 'none' : 'flex';
+    };
+    document.getElementById('batchBgPicker').oninput = (e) => {
+      batchBgColor = e.target.value;
+      document.getElementById('batchBgHex').value = batchBgColor;
+    };
+    document.getElementById('batchBgHex').oninput = (e) => {
+      const val = e.target.value.trim();
+      if (/^#[0-9a-fA-F]{6}$/.test(val)) {
+        batchBgColor = val.toLowerCase();
+        document.getElementById('batchBgPicker').value = batchBgColor;
+      }
+    };
+    document.getElementById('batchBgMode').onchange = (e) => {
+      batchBgMode = e.target.value;
+    };
+    document.getElementById('batchBgTol').oninput = (e) => {
+      batchBgTolerance = parseInt(e.target.value, 10) || 0;
+      document.getElementById('batchBgTolVal').textContent = `${batchBgTolerance}`;
+    };
+    document.getElementById('batchBgCopyCheck').onchange = (e) => {
+      batchBgSaveAsNew = e.target.checked;
+    };
+    document.getElementById('batchBgApplyBtn').onclick = applyBatchRemoveBg;
 
     updateBatchTransferPreview();
     syncBatchRenameInputs();
@@ -1322,8 +1506,182 @@ async function renderInspector() {
   const defaultCopyName = buildDefaultCopyName(tex, donorTexture);
   const defaultSwapName = buildDefaultSuffixName(tex, 'swap');
   const defaultAdjName = buildDefaultSuffixName(tex, 'adj');
+  const defaultNoBgName = buildDefaultSuffixName(tex, 'nobg');
+
+  if (!bgRemoveColorInitialized) {
+    bgRemoveColor = palette.length ? palette[0].hex : '#ffffff';
+    bgRemoveColorInitialized = true;
+  }
+
+  const bgSwatchesHtml = palette.slice(0, 12).map((swatch) => {
+    const safeHex = escapeHtml(swatch.hex);
+    return `<button type="button" class="mini-swatch bg-quick-swatch" data-hex="${safeHex}" title="Set background color ${safeHex}" style="background:${safeHex}"></button>`;
+  }).join('');
 
   const isCurrentDonor = Boolean(donorTexture && donorTexture.path === tex.path);
+
+  const organizeHtml = `
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="editName">File name</label>
+      <input type="text" id="editName" value="${escapeHtml(tex.name)}">
+    </div>
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="editCategory">Category (subfolder)</label>
+      <input type="text" id="editCategory" value="${escapeHtml(tex.category)}" placeholder="e.g. blocks/wood">
+    </div>
+    <button type="button" class="btn-icon" id="saveOrgBtn" style="width:100%">
+      ${ic('save', 14)}<span>Save Organization</span>
+    </button>
+  `;
+
+  const previewHtml = `
+    <div class="preview-row">
+      <img id="baseSourceImg" class="single-preview checkerboard" src="${imgUrl}">
+      <div class="tiling-grid checkerboard">
+        ${Array(9).fill(`<div style="background-image:url('${imgUrl}')"></div>`).join('')}
+      </div>
+      <div style="font-size:12px; color:var(--muted);">
+        <div><strong style="color:#fff">${tex.width}x${tex.height}</strong> px</div>
+        <div style="margin-top:4px;">Folder: ${escapeHtml(tex.category)}</div>
+        <div style="margin-top:4px;">${tex.is_animated ? `Animated (${tex.frame_count} frames)` : 'Static texture'}</div>
+      </div>
+    </div>
+
+    ${showAnimSection ? `
+      <div class="anim-controls">
+        <div class="anim-bar">
+          <canvas id="animCanvas" class="anim-canvas checkerboard"></canvas>
+          <div style="display:flex; flex-direction:column; gap:6px; flex:1;">
+            <div id="animFrameInfo" style="color:#fff; font-weight:600;"></div>
+            <div class="inline-row">
+              <button type="button" class="secondary btn-icon" id="toggleAnimBtn">
+                ${animPlaying ? `${ic('pause', 14)}<span>Pause</span>` : `${ic('play', 14)}<span>Play</span>`}
+              </button>
+              <label for="fpsInput">FPS:</label>
+              <input type="number" id="fpsInput" value="${animFps}" min="1" max="60">
+            </div>
+            <div class="inline-row">
+              <label for="frameSizeInput">Frame px:</label>
+              <input type="number" id="frameSizeInput" value="${tex.frame_size}" min="1" max="512">
+            </div>
+          </div>
+        </div>
+        <div class="frames-strip" id="framesStrip"></div>
+      </div>
+    ` : ''}
+  `;
+
+  const paletteSectionHtml = `
+    <div class="palette-list" id="paletteList">${paletteHtml || '<span style="font-size:12px;color:var(--muted)">Transparent</span>'}</div>
+    <div class="helper-note">Click a palette swatch to replace all matching pixels.</div>
+    <div id="colorSwapBox" class="tool-card" style="display:${swapSourceColor ? 'flex' : 'none'}; margin-top:0;"></div>
+  `;
+
+  const colorAdjHtml = `
+    <div class="slider-row">
+      <label for="adjHue">Hue</label>
+      <input type="range" id="adjHue" min="-180" max="180" step="1" value="${adjState.hue}">
+      <span class="slider-value" id="adjHueVal">${adjState.hue}&deg;</span>
+    </div>
+    <div class="slider-row">
+      <label for="adjSat">Saturation</label>
+      <input type="range" id="adjSat" min="0" max="200" step="1" value="${adjState.saturation}">
+      <span class="slider-value" id="adjSatVal">${adjState.saturation}%</span>
+    </div>
+    <div class="slider-row">
+      <label for="adjBright">Brightness</label>
+      <input type="range" id="adjBright" min="0" max="200" step="1" value="${adjState.brightness}">
+      <span class="slider-value" id="adjBrightVal">${adjState.brightness}%</span>
+    </div>
+    <div class="slider-row">
+      <label for="adjContrast">Contrast</label>
+      <input type="range" id="adjContrast" min="0" max="200" step="1" value="${adjState.contrast}">
+      <span class="slider-value" id="adjContrastVal">${adjState.contrast}%</span>
+    </div>
+
+    <div id="adjCompareContainer"></div>
+
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="adjCopyNameInput">Copy file name</label>
+      <input type="text" id="adjCopyNameInput" value="${escapeHtml(defaultAdjName)}">
+    </div>
+    <div class="inline-row">
+      <button type="button" class="btn-icon" id="adjCopyBtn" style="flex:1">${ic('copy', 14)}<span>Create Copy</span></button>
+      <button type="button" class="secondary btn-icon" id="adjOverwriteBtn">${ic('save', 14)}<span>Overwrite</span></button>
+      <button type="button" class="secondary btn-icon" id="adjResetBtn">${ic('rotate-ccw', 14)}<span>Reset</span></button>
+    </div>
+  `;
+
+  const transferHtml = `
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="donorSelect">Pull color palette from:</label>
+      <select id="donorSelect" style="width:100%">${donorOptions}</select>
+      <div class="inline-row" style="margin-top:6px;">
+        <button type="button" class="secondary btn-icon ${isPickingDonor ? 'active-mode' : ''}" id="pickDonorBtn" style="flex:1">
+          ${ic('pipette', 14)}<span>${isPickingDonor ? 'Picking...' : 'Pick from Grid'}</span>
+        </button>
+        <button type="button" class="secondary btn-icon" id="clearDonorBtn">${ic('x', 14)}<span>Clear</span></button>
+      </div>
+      <div class="donor-tag ${donorTexture ? '' : 'none'}" id="donorPathLabel" style="margin-top:6px;">
+        Donor: ${donorTexture ? escapeHtml(donorTexture.path) : 'none'}
+      </div>
+    </div>
+
+    <div id="compareContainer"></div>
+
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="copyNameInput">Copy file name</label>
+      <input type="text" id="copyNameInput" value="${escapeHtml(defaultCopyName)}" placeholder="e.g. rock_moss.png">
+    </div>
+
+    <div style="display:flex; gap:8px;">
+      <button type="button" class="btn-icon" id="transferCopyBtn" style="flex:1">${ic('copy', 14)}<span>Create Copy</span></button>
+      <button type="button" class="secondary btn-icon" id="transferOverwriteBtn">${ic('save', 14)}<span>Overwrite</span></button>
+    </div>
+  `;
+
+  const removeBgHtml = `
+    <div class="color-picker-row">
+      <input type="color" id="bgRemoveColor" value="${escapeHtml(bgRemoveColor)}">
+      <input type="text" id="bgRemoveHex" value="${escapeHtml(bgRemoveColor)}" maxlength="7" style="width:92px;">
+      <button type="button" class="secondary btn-icon ${isPickingBgPixel ? 'active-mode' : ''}" id="bgPickFromPreviewBtn" style="flex:1;">
+        ${ic('pipette', 14)}<span>${isPickingBgPixel ? 'Click Preview...' : 'Pick from Preview'}</span>
+      </button>
+    </div>
+
+    ${bgSwatchesHtml ? `<div class="mini-palette">${bgSwatchesHtml}</div>` : ''}
+
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="bgRemoveMode">Removal mode</label>
+      <select id="bgRemoveMode" style="width:100%">
+        <option value="flood" ${bgRemoveMode === 'flood' ? 'selected' : ''}>Flood fill from edges (keep interior details)</option>
+        <option value="global" ${bgRemoveMode === 'global' ? 'selected' : ''}>Global color match (all matching pixels)</option>
+      </select>
+    </div>
+
+    <div class="slider-row">
+      <label for="bgRemoveTolerance">Tolerance</label>
+      <input type="range" id="bgRemoveTolerance" min="0" max="100" step="1" value="${bgRemoveTolerance}">
+      <span class="slider-value" id="bgRemoveTolVal">${bgRemoveTolerance}</span>
+    </div>
+
+    <div id="bgRemoveCompareContainer"></div>
+
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="bgRemoveCopyNameInput">Copy file name</label>
+      <input type="text" id="bgRemoveCopyNameInput" value="${escapeHtml(defaultNoBgName)}">
+    </div>
+    <div class="inline-row">
+      <button type="button" class="btn-icon" id="bgRemoveCopyBtn" style="flex:1">${ic('copy', 14)}<span>Create Copy</span></button>
+      <button type="button" class="secondary btn-icon" id="bgRemoveOverwriteBtn">${ic('save', 14)}<span>Overwrite</span></button>
+    </div>
+  `;
+
+  const deleteHtml = `
+    <button type="button" class="danger btn-icon" id="deleteSingleBtn" style="width:100%">
+      ${ic('trash-2', 14)}<span>Delete Texture</span>
+    </button>
+  `;
 
   panel.innerHTML = `
     <div class="inspector-top">
@@ -1331,143 +1689,43 @@ async function renderInspector() {
         ${escapeHtml(tex.name)}
       </div>
       <div class="inline-row">
-        <button type="button" class="secondary ${isCurrentDonor ? 'active-mode' : ''}" id="useAsDonorBtn" title="Set this texture as the active color transfer donor">
-          ${isCurrentDonor ? 'Active Donor' : 'Use as Donor'}
+        <button type="button" class="btn-icon" id="editPixelsBtn" title="Open built-in Pixel Art Editor">
+          ${ic('pencil', 14)}<span>Edit Pixels</span>
         </button>
-        <button type="button" class="secondary" id="deselectBtn">Deselect</button>
+        <button type="button" class="secondary btn-icon ${isCurrentDonor ? 'active-mode' : ''}" id="useAsDonorBtn" title="Set this texture as the active color transfer donor">
+          ${ic('pipette', 14)}<span>${isCurrentDonor ? 'Active Donor' : 'Use as Donor'}</span>
+        </button>
+        <button type="button" class="secondary btn-icon" id="deselectBtn" title="Deselect texture">
+          ${ic('x', 14)}<span>Deselect</span>
+        </button>
       </div>
     </div>
 
-    <div>
-      <div class="section-title">Preview &amp; Tiling (3x3)</div>
-      <div class="preview-row">
-        <img id="baseSourceImg" class="single-preview checkerboard" src="${imgUrl}">
-        <div class="tiling-grid checkerboard">
-          ${Array(9).fill(`<div style="background-image:url('${imgUrl}')"></div>`).join('')}
-        </div>
-        <div style="font-size:12px; color:var(--muted);">
-          <div><strong style="color:#fff">${tex.width}x${tex.height}</strong> px</div>
-          <div style="margin-top:4px;">Folder: ${escapeHtml(tex.category)}</div>
-          <div style="margin-top:4px;">${tex.is_animated ? `Animated (${tex.frame_count} frames)` : 'Static texture'}</div>
-        </div>
-      </div>
-
-      ${showAnimSection ? `
-        <div class="anim-controls">
-          <div class="anim-bar">
-            <canvas id="animCanvas" class="anim-canvas checkerboard"></canvas>
-            <div style="display:flex; flex-direction:column; gap:6px; flex:1;">
-              <div id="animFrameInfo" style="color:#fff; font-weight:600;"></div>
-              <div class="inline-row">
-                <button type="button" class="secondary" id="toggleAnimBtn">${animPlaying ? 'Pause' : 'Play'}</button>
-                <label for="fpsInput">FPS:</label>
-                <input type="number" id="fpsInput" value="${animFps}" min="1" max="60">
-              </div>
-              <div class="inline-row">
-                <label for="frameSizeInput">Frame px:</label>
-                <input type="number" id="frameSizeInput" value="${tex.frame_size}" min="1" max="512">
-              </div>
-            </div>
-          </div>
-          <div class="frames-strip" id="framesStrip"></div>
-        </div>
-      ` : ''}
-    </div>
-
-    <div>
-      <div class="section-title">Detected Palette (${palette.length} colors)</div>
-      <div class="palette-list" id="paletteList">${paletteHtml || '<span style="font-size:12px;color:var(--muted)">Transparent</span>'}</div>
-      <div class="helper-note" style="margin-top:6px;">Click a palette swatch to replace all matching pixels.</div>
-      <div id="colorSwapBox" class="tool-card" style="display:${swapSourceColor ? 'flex' : 'none'};"></div>
-    </div>
-
-    <div>
-      <div class="section-title">Color Adjustments</div>
-      <div class="tool-card">
-        <div class="slider-row">
-          <label for="adjHue">Hue</label>
-          <input type="range" id="adjHue" min="-180" max="180" step="1" value="${adjState.hue}">
-          <span class="slider-value" id="adjHueVal">${adjState.hue}&deg;</span>
-        </div>
-        <div class="slider-row">
-          <label for="adjSat">Saturation</label>
-          <input type="range" id="adjSat" min="0" max="200" step="1" value="${adjState.saturation}">
-          <span class="slider-value" id="adjSatVal">${adjState.saturation}%</span>
-        </div>
-        <div class="slider-row">
-          <label for="adjBright">Brightness</label>
-          <input type="range" id="adjBright" min="0" max="200" step="1" value="${adjState.brightness}">
-          <span class="slider-value" id="adjBrightVal">${adjState.brightness}%</span>
-        </div>
-        <div class="slider-row">
-          <label for="adjContrast">Contrast</label>
-          <input type="range" id="adjContrast" min="0" max="200" step="1" value="${adjState.contrast}">
-          <span class="slider-value" id="adjContrastVal">${adjState.contrast}%</span>
-        </div>
-
-        <div id="adjCompareContainer"></div>
-
-        <div class="form-group" style="margin-bottom:0;">
-          <label for="adjCopyNameInput">Copy file name</label>
-          <input type="text" id="adjCopyNameInput" value="${escapeHtml(defaultAdjName)}">
-        </div>
-        <div class="inline-row">
-          <button type="button" id="adjCopyBtn" style="flex:1">Create Copy</button>
-          <button type="button" class="secondary" id="adjOverwriteBtn">Overwrite</button>
-          <button type="button" class="secondary" id="adjResetBtn">Reset</button>
-        </div>
-      </div>
-    </div>
-
-    <div>
-      <div class="section-title">Transfer Colors (Gradient Map)</div>
-      <div class="form-group">
-        <label for="donorSelect">Pull color palette from:</label>
-        <select id="donorSelect" style="width:100%">${donorOptions}</select>
-        <div class="inline-row" style="margin-top:4px;">
-          <button type="button" class="secondary ${isPickingDonor ? 'active-mode' : ''}" id="pickDonorBtn" style="flex:1">
-            ${isPickingDonor ? 'Picking...' : 'Pick from Grid'}
-          </button>
-          <button type="button" class="secondary" id="clearDonorBtn">Clear</button>
-        </div>
-        <div class="donor-tag ${donorTexture ? '' : 'none'}" id="donorPathLabel">
-          Donor: ${donorTexture ? escapeHtml(donorTexture.path) : 'none'}
-        </div>
-      </div>
-
-      <div id="compareContainer"></div>
-
-      <div class="form-group" style="margin-top:12px;">
-        <label for="copyNameInput">Copy file name</label>
-        <input type="text" id="copyNameInput" value="${escapeHtml(defaultCopyName)}" placeholder="e.g. rock_moss.png">
-      </div>
-
-      <div style="display:flex; gap:8px;">
-        <button type="button" id="transferCopyBtn" style="flex:1">Create Copy</button>
-        <button type="button" class="secondary" id="transferOverwriteBtn">Overwrite</button>
-      </div>
-    </div>
-
-    <div>
-      <div class="section-title">Organize File</div>
-      <div class="form-group">
-        <label for="editName">File name</label>
-        <input type="text" id="editName" value="${escapeHtml(tex.name)}">
-      </div>
-      <div class="form-group">
-        <label for="editCategory">Category (subfolder)</label>
-        <input type="text" id="editCategory" value="${escapeHtml(tex.category)}" placeholder="e.g. blocks/wood">
-      </div>
-      <button type="button" id="saveOrgBtn" style="width:100%">Save Organization</button>
-    </div>
-
-    <div class="danger-zone">
-      <div class="section-title" style="margin-bottom:0; color:#fca5a5;">Delete Texture</div>
-      <button type="button" class="danger" id="deleteSingleBtn" style="width:100%">Delete Texture</button>
-    </div>
+    ${renderAccordion('preview', 'Preview & Tiling (3x3)', 'eye', previewHtml, openInspectorSections.has('preview'), '', `${tex.width}x${tex.height}`)}
+    ${renderAccordion('organize', 'Organize Files', 'folder-open', organizeHtml, openInspectorSections.has('organize'))}
+    ${renderAccordion('palette', 'Detected Palette & Color Swap', 'palette', paletteSectionHtml, openInspectorSections.has('palette'), '', `${palette.length}`)}
+    ${renderAccordion('adjust', 'Color Adjustments', 'sliders-horizontal', colorAdjHtml, openInspectorSections.has('adjust'))}
+    ${renderAccordion('transfer', 'Transfer Colors (Gradient Map)', 'arrow-left-right', transferHtml, openInspectorSections.has('transfer'))}
+    ${renderAccordion('remove-bg', 'Remove Background', 'eraser', removeBgHtml, openInspectorSections.has('remove-bg'))}
+    ${renderAccordion('delete', 'Delete Texture', 'trash-2', deleteHtml, openInspectorSections.has('delete'), 'danger-accordion')}
   `;
+  bindAccordionState(panel, openInspectorSections);
 
   document.getElementById('deselectBtn').onclick = deselectTexture;
+  document.getElementById('editPixelsBtn').onclick = () => {
+    if (window.PixelEditor) {
+      window.PixelEditor.open(tex, palette, {
+        onSaved: async (newPath, saveAsNew) => {
+          invalidateTextureCache(tex.path, !saveAsNew);
+          invalidateTextureCache(newPath, !saveAsNew);
+          resetEditToolsState();
+          await loadTextures();
+          const updated = allTextures.find((t) => t.path === newPath);
+          if (updated) selectTexture(updated);
+        },
+      });
+    }
+  };
   document.getElementById('useAsDonorBtn').onclick = () => chooseDonorTexture(tex);
   document.getElementById('donorSelect').onchange = (e) => onDonorSelectChange(e.target.value);
   document.getElementById('pickDonorBtn').onclick = () => setPickingDonor(!isPickingDonor);
@@ -1498,6 +1756,9 @@ async function renderInspector() {
 
   // Bind color adjustment sliders
   bindAdjustmentControls();
+
+  // Bind background color remover controls
+  bindBgRemoverControls();
 
   const sourceImg = document.getElementById('baseSourceImg');
   if (showAnimSection) {
@@ -1797,6 +2058,202 @@ async function applyColorAdjustment(saveAsNew) {
   if (updated) selectTexture(updated);
 }
 
+function samplePixelHexFromImg(imgEl, event) {
+  if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight) return null;
+  const rect = imgEl.getBoundingClientRect();
+  const px = Math.floor(((event.clientX - rect.left) / rect.width) * imgEl.naturalWidth);
+  const py = Math.floor(((event.clientY - rect.top) / rect.height) * imgEl.naturalHeight);
+  const cx = Math.max(0, Math.min(imgEl.naturalWidth - 1, px));
+  const cy = Math.max(0, Math.min(imgEl.naturalHeight - 1, py));
+
+  const off = document.createElement('canvas');
+  off.width = imgEl.naturalWidth;
+  off.height = imgEl.naturalHeight;
+  const ctx = off.getContext('2d');
+  ctx.drawImage(imgEl, 0, 0);
+  const pixel = ctx.getImageData(cx, cy, 1, 1).data;
+  if (pixel[3] === 0) return null;
+  const toHex = (v) => v.toString(16).padStart(2, '0');
+  return `#${toHex(pixel[0])}${toHex(pixel[1])}${toHex(pixel[2])}`;
+}
+
+function setPickingBgPixel(active) {
+  isPickingBgPixel = active;
+  if (active) {
+    openInspectorSections.add('preview');
+    const previewDetails = document.querySelector('details.accordion-section[data-section="preview"]');
+    if (previewDetails) previewDetails.open = true;
+  }
+  const btn = document.getElementById('bgPickFromPreviewBtn');
+  const sourceImg = document.getElementById('baseSourceImg');
+  if (btn) {
+    btn.classList.toggle('active-mode', active);
+    btn.innerHTML = `${ic('pipette', 14)}<span>${active ? 'Click Preview...' : 'Pick from Preview'}</span>`;
+  }
+  if (sourceImg) {
+    sourceImg.classList.toggle('preview-pick-active', active);
+  }
+}
+
+function bindBgRemoverControls() {
+  const picker = document.getElementById('bgRemoveColor');
+  const hexInput = document.getElementById('bgRemoveHex');
+  const modeSelect = document.getElementById('bgRemoveMode');
+  const tolSlider = document.getElementById('bgRemoveTolerance');
+  const tolVal = document.getElementById('bgRemoveTolVal');
+  const pickBtn = document.getElementById('bgPickFromPreviewBtn');
+  const sourceImg = document.getElementById('baseSourceImg');
+  if (!picker || !hexInput || !modeSelect || !tolSlider) return;
+
+  const scheduleBgPreview = () => {
+    if (bgDebounceTimer) clearTimeout(bgDebounceTimer);
+    bgDebounceTimer = setTimeout(updateBgRemovePreview, 120);
+  };
+
+  const applyBgHex = (hex) => {
+    bgRemoveColor = hex.toLowerCase();
+    picker.value = bgRemoveColor;
+    hexInput.value = bgRemoveColor;
+    scheduleBgPreview();
+  };
+
+  picker.oninput = () => applyBgHex(picker.value);
+  hexInput.oninput = () => {
+    const val = hexInput.value.trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(val)) {
+      applyBgHex(val);
+    }
+  };
+  modeSelect.onchange = () => {
+    bgRemoveMode = modeSelect.value;
+    scheduleBgPreview();
+  };
+  tolSlider.oninput = () => {
+    bgRemoveTolerance = parseInt(tolSlider.value, 10) || 0;
+    if (tolVal) tolVal.textContent = `${bgRemoveTolerance}`;
+    scheduleBgPreview();
+  };
+
+  document.querySelectorAll('.bg-quick-swatch').forEach((btn) => {
+    btn.onclick = () => {
+      if (btn.dataset.hex) applyBgHex(btn.dataset.hex);
+    };
+  });
+
+  if (pickBtn) {
+    pickBtn.onclick = () => setPickingBgPixel(!isPickingBgPixel);
+  }
+  if (sourceImg) {
+    sourceImg.onclick = (event) => {
+      if (!isPickingBgPixel) return;
+      const sampled = samplePixelHexFromImg(sourceImg, event);
+      setPickingBgPixel(false);
+      if (!sampled) {
+        alert('Clicked pixel is already transparent.');
+        return;
+      }
+      applyBgHex(sampled);
+    };
+  }
+
+  document.getElementById('bgRemoveCopyBtn').onclick = () => applyBgRemoval(true);
+  document.getElementById('bgRemoveOverwriteBtn').onclick = () => applyBgRemoval(false);
+
+  setPickingBgPixel(isPickingBgPixel);
+  updateBgRemovePreview();
+}
+
+async function updateBgRemovePreview() {
+  const container = document.getElementById('bgRemoveCompareContainer');
+  if (!container || !selectedTexture) return;
+  if (!/^#[0-9a-fA-F]{6}$/.test(bgRemoveColor)) return;
+
+  const activePath = selectedTexture.path;
+  const origUrl = getTextureUrl(activePath);
+
+  container.innerHTML = `
+    <div class="compare-box" style="margin-top:0;">
+      <div class="compare-col">
+        <span>Original</span>
+        <img class="checkerboard" src="${origUrl}">
+      </div>
+      <div class="compare-col">
+        <span id="bgRemovePreviewLabel">Transparent</span>
+        <div id="bgRemovePreviewSlot" style="color:var(--muted); padding: 40px 0;">Loading...</div>
+      </div>
+    </div>
+  `;
+
+  const res = await fetch('/api/preview-remove-bg', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: activePath,
+      bg_color: bgRemoveColor,
+      mode: bgRemoveMode,
+      tolerance: bgRemoveTolerance,
+    }),
+  });
+  const data = await res.json();
+
+  if (!selectedTexture || selectedTexture.path !== activePath) return;
+  const slot = document.getElementById('bgRemovePreviewSlot');
+  if (!slot) return;
+
+  if (data.error) {
+    slot.textContent = data.error;
+    return;
+  }
+
+  const label = document.getElementById('bgRemovePreviewLabel');
+  if (label && typeof data.removed_pixels === 'number') {
+    label.textContent = `Preview (-${data.removed_pixels} px)`;
+  }
+  slot.innerHTML = `<img class="checkerboard preview-img" src="${data.preview_data_url}">`;
+}
+
+async function applyBgRemoval(saveAsNew) {
+  if (!selectedTexture) return;
+  const hex = document.getElementById('bgRemoveHex').value.trim();
+  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) {
+    alert('Enter a valid hex color such as #ffffff.');
+    return;
+  }
+
+  if (!saveAsNew && !confirm(`Overwrite "${selectedTexture.path}" with background removed? This cannot be undone.`)) {
+    return;
+  }
+
+  const copyInput = document.getElementById('bgRemoveCopyNameInput');
+  const customName = saveAsNew && copyInput ? copyInput.value : '';
+
+  const res = await fetch('/api/remove-bg', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: selectedTexture.path,
+      bg_color: hex,
+      mode: bgRemoveMode,
+      tolerance: bgRemoveTolerance,
+      save_as_new: saveAsNew,
+      custom_name: customName,
+    }),
+  });
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    return;
+  }
+
+  invalidateTextureCache(selectedTexture.path, !saveAsNew);
+  invalidateTextureCache(data.new_path, !saveAsNew);
+  resetEditToolsState();
+
+  await loadTextures();
+  const updated = allTextures.find((t) => t.path === data.new_path);
+  if (updated) selectTexture(updated);
+}
+
 async function selectTexture(tex) {
   if (!selectedTexture || selectedTexture.path !== tex.path) {
     resetEditToolsState();
@@ -1828,7 +2285,7 @@ function chooseDonorTexture(tex) {
   if (useBtn && selectedTexture) {
     const isSelf = selectedTexture.path === tex.path;
     useBtn.classList.toggle('active-mode', isSelf);
-    useBtn.textContent = isSelf ? 'Active Donor' : 'Use as Donor';
+    useBtn.innerHTML = `${ic('pipette', 14)}<span>${isSelf ? 'Active Donor' : 'Use as Donor'}</span>`;
   }
 
   if (multiSelectMode) {

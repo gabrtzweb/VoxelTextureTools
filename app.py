@@ -9,8 +9,11 @@ from PIL import Image
 
 from image_ops import (
     compute_adjusted_image,
+    compute_background_removed_image,
     compute_color_swap_image,
     compute_transferred_image,
+    decode_data_url_image,
+    detect_border_bg_hex,
     extract_palette,
     image_to_data_url,
 )
@@ -749,6 +752,197 @@ def adjust_color():
         return jsonify({"error": str(exc)}), 400
 
     return jsonify({"success": True, "new_path": out_rel})
+
+
+@app.route("/api/save-pixels", methods=["POST"])
+def save_pixels():
+    """Save edited pixel art PNG data from the built-in canvas editor."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+    image_data_url = data.get("image_data_url", "")
+    save_as_new = bool(data.get("save_as_new", True))
+    custom_name = (data.get("custom_name") or "").strip()
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        edited_img = decode_data_url_image(image_data_url)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    try:
+        out_rel = save_edited_image(
+            full_path, edited_img, save_as_new, custom_name, "edit"
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({
+        "success": True,
+        "new_path": out_rel,
+        "width": edited_img.width,
+        "height": edited_img.height,
+    })
+
+
+def parse_bg_removal_params(data: dict) -> tuple[str, str, int]:
+    """Parse background removal color, mode, and tolerance parameters."""
+    bg_color = (data.get("bg_color") or "").strip()
+    mode = (data.get("mode") or "flood").strip().lower()
+    if mode not in {"flood", "global"}:
+        raise ValueError("Removal mode must be 'flood' or 'global'")
+
+    try:
+        tolerance = int(data.get("tolerance", 0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Tolerance must be an integer") from exc
+
+    tolerance = max(0, min(255, tolerance))
+    return bg_color, mode, tolerance
+
+
+@app.route("/api/preview-remove-bg", methods=["POST"])
+def preview_remove_bg():
+    """Return a base64 PNG preview of background removal without saving to disk."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        bg_color, mode, tolerance = parse_bg_removal_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    try:
+        result_img, removed_pixels = compute_background_removed_image(
+            full_path, bg_color, mode=mode, tolerance=tolerance
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({
+        "preview_data_url": image_to_data_url(result_img),
+        "removed_pixels": removed_pixels,
+    })
+
+
+@app.route("/api/remove-bg", methods=["POST"])
+def remove_bg():
+    """Remove a background color and save as a copy or overwrite the original."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+    save_as_new = bool(data.get("save_as_new", True))
+    custom_name = (data.get("custom_name") or "").strip()
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        bg_color, mode, tolerance = parse_bg_removal_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    try:
+        result_img, removed_pixels = compute_background_removed_image(
+            full_path, bg_color, mode=mode, tolerance=tolerance
+        )
+        out_rel = save_edited_image(
+            full_path, result_img, save_as_new, custom_name, "nobg"
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({
+        "success": True,
+        "new_path": out_rel,
+        "removed_pixels": removed_pixels,
+    })
+
+
+@app.route("/api/batch-remove-bg", methods=["POST"])
+def batch_remove_bg():
+    """Remove background color across multiple selected textures."""
+    data = request.json or {}
+    paths = data.get("paths") or []
+    save_as_new = bool(data.get("save_as_new", True))
+    suffix = (data.get("suffix") or "_nobg").strip()
+
+    if not isinstance(paths, list) or len(paths) == 0:
+        return jsonify({"error": "No textures selected"}), 400
+
+    if save_as_new and ("/" in suffix or "\\" in suffix):
+        return jsonify({"error": "Suffix cannot contain path separators"}), 400
+
+    try:
+        bg_color, mode, tolerance = parse_bg_removal_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    auto_detect = bg_color.lower() == "auto"
+    resolved_root = TEXTURES_DIR.resolve()
+    processed = []
+    errors = []
+
+    for rel_path in paths:
+        try:
+            full_path = resolve_texture_path(rel_path)
+        except ValueError:
+            errors.append(f"{rel_path}: invalid path")
+            continue
+
+        if not full_path.is_file():
+            errors.append(f"{rel_path}: not found")
+            continue
+
+        chosen_bg = detect_border_bg_hex(full_path) if auto_detect else bg_color
+        if not chosen_bg:
+            # Borders are already transparent when auto-detecting; skip cleanly
+            processed.append({
+                "source": rel_path,
+                "new_path": rel_path,
+                "removed_pixels": 0,
+                "skipped": True,
+            })
+            continue
+
+        try:
+            result_img, removed_pixels = compute_background_removed_image(
+                full_path, chosen_bg, mode=mode, tolerance=tolerance
+            )
+            if save_as_new:
+                out_name = sanitize_png_name(
+                    f"{full_path.stem}{suffix}.png", full_path.name
+                )
+                out_full = (full_path.parent / out_name).resolve()
+                if resolved_root not in out_full.parents:
+                    errors.append(f"{rel_path}: invalid output path")
+                    continue
+                result_img.save(out_full)
+                out_rel = str(out_full.relative_to(resolved_root)).replace("\\", "/")
+            else:
+                result_img.save(full_path)
+                out_rel = rel_path
+        except ValueError as exc:
+            errors.append(f"{rel_path}: {exc}")
+            continue
+
+        processed.append({
+            "source": rel_path,
+            "new_path": out_rel,
+            "removed_pixels": removed_pixels,
+        })
+
+    return jsonify({
+        "success": len(errors) == 0,
+        "processed": processed,
+        "errors": errors,
+    })
 
 
 if __name__ == "__main__":

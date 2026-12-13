@@ -5,6 +5,8 @@
   <title>VoxelTextureTools — Texture Studio</title>
   <link rel="stylesheet" href="/static/styles.css">
   <link rel="icon" type="image/png" href="/static/favicon.png">
+  <script src="/static/icons.js" defer></script>
+  <script src="/static/editor.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -15,54 +17,65 @@
     <span>VoxelTextureTools</span>
   </div>
   <div class="controls">
-    <input type="text" id="searchInput" placeholder="Search textures (e.g. grass, moss)..." style="flex: 1;">
+    <div class="search-wrap" style="flex: 1;">
+      <span data-icon="search" data-size="15" data-class="search-icon"></span>
+      <input type="text" id="searchInput" placeholder="Search textures (e.g. grass, moss)...">
+    </div>
 
     <button
       type="button"
-      class="secondary"
+      class="secondary btn-icon"
       id="openFolderBtn"
       title="Open a texture folder on your computer"
     >
-      Open Folder
+      <span data-icon="folder-open" data-size="14"></span>
+      <span>Open Folder</span>
     </button>
 
     <button
       type="button"
-      class="secondary"
+      class="secondary btn-icon"
       id="resetFolderBtn"
       title="Return to default textures/ folder"
       style="display: none;"
     >
-      Default Folder
+      <span data-icon="rotate-ccw" data-size="14"></span>
+      <span>Default Folder</span>
     </button>
 
     <div class="multi-filter" id="categoryFilterBox">
-      <button type="button" class="secondary" id="categoryFilterBtn">
-        Categories (All)
+      <button type="button" class="secondary btn-icon" id="categoryFilterBtn">
+        <span data-icon="filter" data-size="14"></span>
+        <span id="categoryFilterLabel">Categories (All)</span>
       </button>
       <div class="multi-dropdown" id="categoryDropdown"></div>
     </div>
 
     <button
       type="button"
-      class="secondary active-toggle"
+      class="secondary active-toggle btn-icon"
       id="groupPrefixBtn"
       title="Toggle grouping textures by first filename prefix"
     >
-      Group: Prefix
+      <span data-icon="layers" data-size="14"></span>
+      <span>Group: Prefix</span>
     </button>
 
-    <button type="button" class="secondary" id="multiSelectBtn">
-      Multi-Select
+    <button type="button" class="secondary btn-icon" id="multiSelectBtn">
+      <span data-icon="check-square" data-size="14"></span>
+      <span>Multi-Select</span>
     </button>
 
     <div class="zoom-group" title="Grid zoom">
-      <button type="button" id="zoomOutBtn">-</button>
+      <button type="button" id="zoomOutBtn" title="Zoom out"><span data-icon="minus" data-size="14"></span></button>
       <span class="zoom-label" id="zoomLabel">88px</span>
-      <button type="button" id="zoomInBtn">+</button>
+      <button type="button" id="zoomInBtn" title="Zoom in"><span data-icon="plus" data-size="14"></span></button>
     </div>
 
-    <button type="button" class="secondary" id="refreshBtn">Refresh</button>
+    <button type="button" class="secondary btn-icon" id="refreshBtn" title="Refresh textures">
+      <span data-icon="refresh-cw" data-size="14"></span>
+      <span>Refresh</span>
+    </button>
   </div>
 </header>
 
@@ -86,6 +99,8 @@
     <div class="empty-state">Select a texture from the grid to inspect, organize, animate, edit colors, or delete.</div>
   </aside>
 </main>
+
+<div id="pixelEditorModal" class="editor-modal" role="dialog" aria-modal="true" aria-label="Pixel Art Editor"></div>
 
 </body>
 </html>
