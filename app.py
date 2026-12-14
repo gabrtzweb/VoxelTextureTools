@@ -497,9 +497,14 @@ def batch_transfer_colors():
     palette_rel = data.get("palette_path", "")
     output_mode = (data.get("output_mode") or "suffix").strip().lower()
     affix = (data.get("affix") or "").strip()
+    protected_colors = data.get("protected_colors") or []
+    excluded_donor_colors = data.get("excluded_donor_colors") or []
 
     if not isinstance(paths, list) or len(paths) == 0:
         return jsonify({"error": "No base textures selected"}), 400
+
+    if not isinstance(protected_colors, list) or not isinstance(excluded_donor_colors, list):
+        return jsonify({"error": "Color filter lists must be arrays"}), 400
 
     if output_mode not in {"prefix", "suffix", "overwrite"}:
         return jsonify({"error": "Invalid output mode"}), 400
@@ -536,7 +541,12 @@ def batch_transfer_colors():
             continue
 
         try:
-            result_img, stats = compute_transferred_image(base_full, palette_full)
+            result_img, stats = compute_transferred_image(
+                base_full,
+                palette_full,
+                protected_colors=protected_colors,
+                excluded_donor_colors=excluded_donor_colors,
+            )
         except ValueError as exc:
             errors.append(f"{rel_path}: {exc}")
             continue
@@ -575,6 +585,11 @@ def preview_transfer():
     data = request.json or {}
     base_rel = data.get("base_path", "")
     palette_rel = data.get("palette_path", "")
+    protected_colors = data.get("protected_colors") or []
+    excluded_donor_colors = data.get("excluded_donor_colors") or []
+
+    if not isinstance(protected_colors, list) or not isinstance(excluded_donor_colors, list):
+        return jsonify({"error": "Color filter lists must be arrays"}), 400
 
     try:
         base_full = resolve_texture_path(base_rel)
@@ -586,7 +601,12 @@ def preview_transfer():
         return jsonify({"error": "Texture not found"}), 404
 
     try:
-        result_img, stats = compute_transferred_image(base_full, palette_full)
+        result_img, stats = compute_transferred_image(
+            base_full,
+            palette_full,
+            protected_colors=protected_colors,
+            excluded_donor_colors=excluded_donor_colors,
+        )
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -604,6 +624,11 @@ def transfer_colors():
     palette_rel = data.get("palette_path", "")
     save_as_new = bool(data.get("save_as_new", True))
     custom_name = (data.get("custom_name") or "").strip()
+    protected_colors = data.get("protected_colors") or []
+    excluded_donor_colors = data.get("excluded_donor_colors") or []
+
+    if not isinstance(protected_colors, list) or not isinstance(excluded_donor_colors, list):
+        return jsonify({"error": "Color filter lists must be arrays"}), 400
 
     try:
         base_full = resolve_texture_path(base_rel)
@@ -615,7 +640,12 @@ def transfer_colors():
         return jsonify({"error": "Texture not found"}), 404
 
     try:
-        result_img, stats = compute_transferred_image(base_full, palette_full)
+        result_img, stats = compute_transferred_image(
+            base_full,
+            palette_full,
+            protected_colors=protected_colors,
+            excluded_donor_colors=excluded_donor_colors,
+        )
         out_rel = save_edited_image(
             base_full,
             result_img,

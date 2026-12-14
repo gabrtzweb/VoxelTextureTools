@@ -18,6 +18,7 @@
     tool: 'pencil',
     brushSize: 1,
     activeColor: '#ffffff',
+    activeAlpha: 255,
     bucketTolerance: 0,
     rectFilled: false,
     showGrid: true,
@@ -33,15 +34,27 @@
     previewPoints: [],
   };
 
-  function hexToRgba(hex) {
-    const clean = (hex || '').replace('#', '').trim();
-    if (!/^[0-9a-fA-F]{6}$/.test(clean)) return [255, 255, 255, 255];
+  function normalizeHexColor(raw) {
+    const clean = (raw || '').trim().replace(/^#+/, '');
+    if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+    return `#${clean.toLowerCase()}`;
+  }
+
+  function hexToRgba(hex, alpha = state.activeAlpha) {
+    const norm = normalizeHexColor(hex);
+    if (!norm) return [255, 255, 255, alpha];
+    const clean = norm.slice(1);
     return [
       parseInt(clean.slice(0, 2), 16),
       parseInt(clean.slice(2, 4), 16),
       parseInt(clean.slice(4, 6), 16),
-      255,
+      Math.max(0, Math.min(255, alpha)),
     ];
+  }
+
+  function rgbaToCss(hex, alpha = state.activeAlpha) {
+    const [r, g, b, a] = hexToRgba(hex, alpha);
+    return `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(3)})`;
   }
 
   function rgbaToHex(r, g, b) {
@@ -50,19 +63,36 @@
   }
 
   function pushRecentColor(hex) {
-    const norm = hex.toLowerCase();
+    const norm = normalizeHexColor(hex);
+    if (!norm) return;
     state.recentColors = [norm, ...state.recentColors.filter((c) => c !== norm)].slice(0, MAX_RECENT);
     renderRecentColors();
   }
 
+  function updateAlphaPreview() {
+    const swatch = document.getElementById('editorColorSwatchFill');
+    const pctEl = document.getElementById('editorAlphaVal');
+    const slider = document.getElementById('editorAlphaSlider');
+    if (swatch) {
+      swatch.style.background = rgbaToCss(state.activeColor, state.activeAlpha);
+    }
+    if (pctEl) {
+      pctEl.textContent = `${Math.round((state.activeAlpha / 255) * 100)}%`;
+    }
+    if (slider) {
+      slider.value = String(state.activeAlpha);
+    }
+  }
+
   function setActiveColor(hex, recordRecent = true) {
-    const clean = (hex || '').trim().toLowerCase();
-    if (!/^#[0-9a-f]{6}$/.test(clean)) return;
+    const clean = normalizeHexColor(hex);
+    if (!clean) return;
     state.activeColor = clean;
     const picker = document.getElementById('editorColorPicker');
     const hexInput = document.getElementById('editorColorHex');
     if (picker) picker.value = clean;
     if (hexInput) hexInput.value = clean;
+    updateAlphaPreview();
     if (recordRecent) pushRecentColor(clean);
   }
 
@@ -289,7 +319,7 @@
 
     // Draw uncommitted shape preview (line / rect)
     if (state.previewPoints.length > 0) {
-      ctx.fillStyle = state.activeColor;
+      ctx.fillStyle = rgbaToCss(state.activeColor, state.activeAlpha);
       for (let i = 0; i < state.previewPoints.length; i += 1) {
         const [px, py] = state.previewPoints[i];
         if (px >= 0 && px < w && py >= 0 && py < h) {
@@ -359,6 +389,7 @@
     if (state.tool === 'eyedropper') {
       const [r, g, b, a] = getPixelAt(x, y);
       if (a > 0) {
+        state.activeAlpha = a;
         setActiveColor(rgbaToHex(r, g, b), true);
       }
       return;
@@ -626,10 +657,18 @@
 
           <div class="editor-sidebar">
             <div class="form-group" style="margin-bottom:0;">
-              <label>Active Color</label>
+              <label>Active Color &amp; Opacity</label>
               <div class="color-picker-row">
+                <div class="alpha-preview-swatch checkerboard" title="Active RGBA color preview">
+                  <div id="editorColorSwatchFill" style="background:${rgbaToCss(state.activeColor, state.activeAlpha)};"></div>
+                </div>
                 <input type="color" id="editorColorPicker" value="${state.activeColor}">
-                <input type="text" id="editorColorHex" value="${state.activeColor}" maxlength="7" style="flex:1;">
+                <input type="text" id="editorColorHex" value="${state.activeColor}" maxlength="7" style="flex:1;" placeholder="#rrggbb">
+              </div>
+              <div class="slider-row" style="margin-top:8px; grid-template-columns: 56px 1fr 40px;">
+                <label for="editorAlphaSlider">Opacity</label>
+                <input type="range" id="editorAlphaSlider" min="0" max="255" step="1" value="${state.activeAlpha}">
+                <span class="slider-value" id="editorAlphaVal">${Math.round((state.activeAlpha / 255) * 100)}%</span>
               </div>
             </div>
 
@@ -711,14 +750,23 @@
 
     const picker = document.getElementById('editorColorPicker');
     const hexInput = document.getElementById('editorColorHex');
+    const alphaSlider = document.getElementById('editorAlphaSlider');
     picker.oninput = () => setActiveColor(picker.value, false);
     picker.onchange = () => setActiveColor(picker.value, true);
-    hexInput.oninput = () => {
-      const val = hexInput.value.trim();
-      if (/^#[0-9a-fA-F]{6}$/.test(val)) {
-        setActiveColor(val, true);
+    const handleHexInput = () => {
+      const norm = normalizeHexColor(hexInput.value);
+      if (norm) {
+        setActiveColor(norm, true);
       }
     };
+    hexInput.oninput = handleHexInput;
+    hexInput.onpaste = () => setTimeout(handleHexInput, 0);
+    if (alphaSlider) {
+      alphaSlider.oninput = () => {
+        state.activeAlpha = Math.max(0, Math.min(255, parseInt(alphaSlider.value, 10) || 0));
+        updateAlphaPreview();
+      };
+    }
 
     const canvas = document.getElementById('editorCanvas');
     canvas.addEventListener('pointerdown', handlePointerDown);
@@ -741,6 +789,7 @@
     state.palette = Array.isArray(palette) ? palette : [];
     state.callbacks = callbacks || {};
     state.activeColor = state.palette.length ? state.palette[0].hex : '#ffffff';
+    state.activeAlpha = 255;
     state.recentColors = state.palette.slice(0, 6).map((p) => p.hex);
     state.history = [];
     state.historyIndex = -1;

@@ -2,6 +2,7 @@
 
 A lightweight web-based studio for browsing, inspecting, organizing, recoloring, and editing pixel-art voxel textures.
 
+<!-- markdownlint-disable MD033 -->
 <table>
   <tr>
     <td align="center" width="50%">
@@ -20,6 +21,7 @@ A lightweight web-based studio for browsing, inspecting, organizing, recoloring,
     </td>
   </tr>
 </table>
+<!-- markdownlint-enable MD033 -->
 
 ## Features
 

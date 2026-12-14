@@ -96,6 +96,165 @@ let animTimer = null;
 let animFrameIndex = 0;
 let animPlaying = true;
 let animFps = 8;
+let currentFramePx = 16;
+let currentAnimFrameIdx = 0;
+const compareAnimTimers = new Set();
+
+let protectedTransferColors = new Set();
+let batchProtectedColors = new Set();
+let excludedDonorColors = new Set();
+const openProtectPanels = new Set();
+
+function bindProtectDetailsState(container) {
+  if (!container) return;
+  container.querySelectorAll('details.protect-box[data-protect-id]').forEach((detailsEl) => {
+    detailsEl.addEventListener('toggle', () => {
+      const id = detailsEl.dataset.protectId;
+      if (!id) return;
+      if (detailsEl.open) {
+        openProtectPanels.add(id);
+      } else {
+        openProtectPanels.delete(id);
+      }
+    });
+  });
+}
+
+async function loadDonorExcludeSwatches(listId, countLabelId) {
+  const listEl = document.getElementById(listId);
+  const countEl = document.getElementById(countLabelId);
+  if (countEl) {
+    countEl.textContent = `Exclude Donor Colors (${excludedDonorColors.size})`;
+  }
+  if (!listEl) return;
+
+  if (!donorTexture) {
+    listEl.innerHTML = '<span class="helper-note">Select a donor texture to exclude colors from its palette.</span>';
+    return;
+  }
+
+  const targetDonorPath = donorTexture.path;
+  listEl.innerHTML = '<span class="helper-note">Loading donor palette...</span>';
+  const palette = await getTexturePalette(targetDonorPath).catch(() => []);
+
+  if (!donorTexture || donorTexture.path !== targetDonorPath) return;
+  const currentListEl = document.getElementById(listId);
+  if (!currentListEl) return;
+
+  if (!palette.length) {
+    currentListEl.innerHTML = '<span class="helper-note">Donor has no visible colors.</span>';
+    return;
+  }
+
+  currentListEl.innerHTML = palette.map((swatch) => {
+    const safeHex = escapeHtml(swatch.hex);
+    const isExcl = excludedDonorColors.has(swatch.hex);
+    return `
+      <button type="button" class="protect-swatch ${isExcl ? 'protected' : ''}" data-hex="${safeHex}" title="${swatch.count} px — click to ${isExcl ? 'include' : 'exclude'}">
+        <span class="swatch-color" style="background:${safeHex}"></span>
+        <span>${safeHex}</span>
+      </button>
+    `;
+  }).join('');
+
+  currentListEl.querySelectorAll('.protect-swatch').forEach((btn) => {
+    btn.onclick = () => {
+      const hex = btn.dataset.hex;
+      if (!hex) return;
+      if (excludedDonorColors.has(hex)) {
+        excludedDonorColors.delete(hex);
+        btn.classList.remove('protected');
+      } else {
+        excludedDonorColors.add(hex);
+        btn.classList.add('protected');
+      }
+      const lbl = document.getElementById(countLabelId);
+      if (lbl) lbl.textContent = `Exclude Donor Colors (${excludedDonorColors.size})`;
+      if (!multiSelectMode && selectedTexture && donorTexture) {
+        updateColorPreview();
+      }
+    };
+  });
+}
+
+function normalizeHexColor(raw) {
+  const clean = (raw || '').trim().replace(/^#+/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return `#${clean.toLowerCase()}`;
+}
+
+function stopCompareAnimLoops() {
+  compareAnimTimers.forEach((timerId) => clearInterval(timerId));
+  compareAnimTimers.clear();
+}
+
+function mountCompareImages(origSlotEl, previewSlotEl, origUrl, previewUrl, tex) {
+  if (!origSlotEl || !previewSlotEl) return;
+  const isAnim = tex && (tex.is_animated || tex.height > tex.width);
+  if (!isAnim) {
+    origSlotEl.innerHTML = `<img class="checkerboard preview-img" src="${origUrl}">`;
+    previewSlotEl.innerHTML = `<img class="checkerboard preview-img" src="${previewUrl}">`;
+    return;
+  }
+
+  const frameW = Math.max(1, tex.width || 16);
+  const frameH = Math.max(1, Math.min(currentFramePx || tex.frame_size || frameW, tex.height || frameW));
+  const totalFrames = Math.max(1, Math.floor((tex.height || frameH) / frameH));
+
+  const origCanvas = document.createElement('canvas');
+  origCanvas.width = frameW;
+  origCanvas.height = frameH;
+  origCanvas.className = 'checkerboard preview-img';
+
+  const prevCanvas = document.createElement('canvas');
+  prevCanvas.width = frameW;
+  prevCanvas.height = frameH;
+  prevCanvas.className = 'checkerboard preview-img';
+
+  origSlotEl.innerHTML = '';
+  origSlotEl.appendChild(origCanvas);
+  previewSlotEl.innerHTML = '';
+  previewSlotEl.appendChild(prevCanvas);
+
+  const origCtx = origCanvas.getContext('2d');
+  const prevCtx = prevCanvas.getContext('2d');
+  origCtx.imageSmoothingEnabled = false;
+  prevCtx.imageSmoothingEnabled = false;
+
+  const origImg = new Image();
+  const prevImg = new Image();
+  let frameIdx = 0;
+
+  const drawBoth = () => {
+    if (origImg.complete && origImg.naturalWidth > 0) {
+      origCtx.clearRect(0, 0, frameW, frameH);
+      origCtx.drawImage(origImg, 0, frameIdx * frameH, frameW, frameH, 0, 0, frameW, frameH);
+    }
+    if (prevImg.complete && prevImg.naturalWidth > 0) {
+      prevCtx.clearRect(0, 0, frameW, frameH);
+      prevCtx.drawImage(prevImg, 0, frameIdx * frameH, frameW, frameH, 0, 0, frameW, frameH);
+    }
+  };
+
+  origImg.onload = drawBoth;
+  prevImg.onload = drawBoth;
+  origImg.src = origUrl;
+  prevImg.src = previewUrl;
+
+  if (totalFrames > 1) {
+    const intervalMs = Math.max(20, Math.round(1000 / Math.max(1, animFps)));
+    const timerId = setInterval(() => {
+      if (!origCanvas.isConnected || !prevCanvas.isConnected) {
+        clearInterval(timerId);
+        compareAnimTimers.delete(timerId);
+        return;
+      }
+      frameIdx = (frameIdx + 1) % totalFrames;
+      drawBoth();
+    }, intervalMs);
+    compareAnimTimers.add(timerId);
+  }
+}
 
 function escapeHtml(value) {
   return String(value)
@@ -132,6 +291,8 @@ function resetEditToolsState() {
   bgRemoveTolerance = 0;
   bgRemoveColorInitialized = false;
   isPickingBgPixel = false;
+  protectedTransferColors.clear();
+  stopCompareAnimLoops();
   if (swapDebounceTimer) {
     clearTimeout(swapDebounceTimer);
     swapDebounceTimer = null;
@@ -429,6 +590,7 @@ function setPickingDonor(active) {
 function clearDonorTexture() {
   donorTexture = null;
   currentPreviewUrl = null;
+  excludedDonorColors.clear();
   setPickingDonor(false);
   syncCardSelectionClasses();
 
@@ -453,6 +615,9 @@ function clearDonorTexture() {
       batchTransferAffix = '';
     }
     updateBatchTransferPreview();
+    loadDonorExcludeSwatches('batchDonorExcludeColorsList', 'batchDonorExcludeCountLabel');
+  } else {
+    loadDonorExcludeSwatches('donorExcludeColorsList', 'donorExcludeCountLabel');
   }
 }
 
@@ -757,6 +922,8 @@ function setupAnimatedPreview(tex, imgElement) {
   const strip = document.getElementById('framesStrip');
   const frameSizeInput = document.getElementById('frameSizeInput');
   const frameInfo = document.getElementById('animFrameInfo');
+  const singleCanvas = document.getElementById('previewSingleCanvas');
+  const tilingCanvas = document.getElementById('previewTilingCanvas');
   if (!canvas || !strip || !frameSizeInput || !frameInfo) return;
 
   frameSizeInput.value = tex.frame_size || 16;
@@ -766,6 +933,7 @@ function setupAnimatedPreview(tex, imgElement) {
     animFrameIndex = 0;
 
     const fSize = Math.max(1, parseInt(frameSizeInput.value, 10) || tex.frame_size || 16);
+    currentFramePx = fSize;
     const totalFrames = Math.max(1, Math.floor(tex.height / fSize));
     const frameWidth = tex.width;
     const frameHeight = Math.min(fSize, tex.height);
@@ -774,6 +942,22 @@ function setupAnimatedPreview(tex, imgElement) {
     canvas.height = frameHeight;
     const ctx = canvas.getContext('2d');
     ctx.imageSmoothingEnabled = false;
+
+    let singleCtx = null;
+    if (singleCanvas) {
+      singleCanvas.width = frameWidth;
+      singleCanvas.height = frameHeight;
+      singleCtx = singleCanvas.getContext('2d');
+      singleCtx.imageSmoothingEnabled = false;
+    }
+
+    let tilingCtx = null;
+    if (tilingCanvas) {
+      tilingCanvas.width = frameWidth * 3;
+      tilingCanvas.height = frameHeight * 3;
+      tilingCtx = tilingCanvas.getContext('2d');
+      tilingCtx.imageSmoothingEnabled = false;
+    }
 
     strip.innerHTML = '';
     for (let i = 0; i < totalFrames; i++) {
@@ -794,8 +978,34 @@ function setupAnimatedPreview(tex, imgElement) {
     }
 
     function drawFrame(idx) {
+      currentAnimFrameIdx = idx;
       ctx.clearRect(0, 0, frameWidth, frameHeight);
       ctx.drawImage(imgElement, 0, idx * frameHeight, frameWidth, frameHeight, 0, 0, frameWidth, frameHeight);
+
+      if (singleCtx) {
+        singleCtx.clearRect(0, 0, frameWidth, frameHeight);
+        singleCtx.drawImage(imgElement, 0, idx * frameHeight, frameWidth, frameHeight, 0, 0, frameWidth, frameHeight);
+      }
+
+      if (tilingCtx) {
+        tilingCtx.clearRect(0, 0, frameWidth * 3, frameHeight * 3);
+        for (let ty = 0; ty < 3; ty += 1) {
+          for (let tx = 0; tx < 3; tx += 1) {
+            tilingCtx.drawImage(
+              imgElement,
+              0,
+              idx * frameHeight,
+              frameWidth,
+              frameHeight,
+              tx * frameWidth,
+              ty * frameHeight,
+              frameWidth,
+              frameHeight,
+            );
+          }
+        }
+      }
+
       frameInfo.textContent = `Frame ${idx + 1}/${totalFrames} (${frameWidth}x${frameHeight})`;
       Array.from(strip.children).forEach((el, i) => {
         el.style.borderColor = i === idx ? 'var(--accent)' : 'var(--border)';
@@ -1149,6 +1359,8 @@ async function applyBatchColorTransfer() {
       palette_path: donorPath,
       output_mode: batchTransferMode,
       affix: affixVal,
+      protected_colors: Array.from(batchProtectedColors),
+      excluded_donor_colors: Array.from(excludedDonorColors),
     }),
   });
   const data = await res.json();
@@ -1254,6 +1466,75 @@ async function applyBatchRemoveBg() {
   }
 }
 
+async function loadBatchProtectSwatches(selectedItems) {
+  const listEl = document.getElementById('batchProtectColorsList');
+  const countEl = document.getElementById('batchProtectCountLabel');
+  if (!listEl) return;
+
+  if (countEl) countEl.textContent = `Protect Base Colors (${batchProtectedColors.size})`;
+
+  if (selectedItems.length === 0 && batchProtectedColors.size === 0) {
+    listEl.innerHTML = '<span class="helper-note">Select textures to load shared palette swatches.</span>';
+    return;
+  }
+
+  listEl.innerHTML = '<span class="helper-note">Loading palettes...</span>';
+  const samplePaths = selectedItems.slice(0, 20);
+  const palettes = await Promise.all(samplePaths.map((p) => getTexturePalette(p).catch(() => [])));
+
+  if (!multiSelectMode) return;
+  const currentListEl = document.getElementById('batchProtectColorsList');
+  if (!currentListEl) return;
+
+  const totals = new Map();
+  palettes.forEach((pal) => {
+    pal.forEach((item) => {
+      totals.set(item.hex, (totals.get(item.hex) || 0) + (item.count || 1));
+    });
+  });
+
+  const sortedHexes = Array.from(totals.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 36)
+    .map((entry) => entry[0]);
+
+  batchProtectedColors.forEach((hex) => {
+    if (!sortedHexes.includes(hex)) sortedHexes.unshift(hex);
+  });
+
+  if (sortedHexes.length === 0) {
+    currentListEl.innerHTML = '<span class="helper-note">No visible colors detected.</span>';
+    return;
+  }
+
+  currentListEl.innerHTML = sortedHexes.map((hex) => {
+    const safeHex = escapeHtml(hex);
+    const isProt = batchProtectedColors.has(hex);
+    return `
+      <button type="button" class="protect-swatch ${isProt ? 'protected' : ''}" data-hex="${safeHex}" title="Click to ${isProt ? 'unprotect' : 'protect'} ${safeHex}">
+        <span class="swatch-color" style="background:${safeHex}"></span>
+        <span>${safeHex}</span>
+      </button>
+    `;
+  }).join('');
+
+  currentListEl.querySelectorAll('.protect-swatch').forEach((btn) => {
+    btn.onclick = () => {
+      const hex = btn.dataset.hex;
+      if (!hex) return;
+      if (batchProtectedColors.has(hex)) {
+        batchProtectedColors.delete(hex);
+        btn.classList.remove('protected');
+      } else {
+        batchProtectedColors.add(hex);
+        btn.classList.add('protected');
+      }
+      const lbl = document.getElementById('batchProtectCountLabel');
+      if (lbl) lbl.textContent = `Protect Base Colors (${batchProtectedColors.size})`;
+    };
+  });
+}
+
 async function renderInspector() {
   const panel = document.getElementById('inspectorPanel');
 
@@ -1318,6 +1599,38 @@ async function renderInspector() {
         <label for="batchTransferAffix">${batchTransferMode === 'prefix' ? 'Prefix text' : 'Suffix text'}</label>
         <input type="text" id="batchTransferAffix" value="${escapeHtml(batchTransferAffix)}" placeholder="${batchTransferMode === 'prefix' ? 'e.g. arctic_' : 'e.g. _arctic'}">
       </div>
+
+      <details class="protect-box" data-protect-id="batch-protect-base" ${openProtectPanels.has('batch-protect-base') ? 'open' : ''}>
+        <summary class="protect-header">
+          <span class="btn-icon">${ic('shield', 14)}<span id="batchProtectCountLabel">Protect Base Colors (${batchProtectedColors.size})</span></span>
+          ${ic('chevron-down', 14, 'accordion-chevron')}
+        </summary>
+        <div class="protect-body">
+          <div class="inline-row" style="justify-content:space-between;">
+            <span class="helper-note">Keep base colors untouched during transfer.</span>
+            <button type="button" class="secondary" id="clearBatchProtectedBtn" style="padding:2px 8px; font-size:11px;">Clear</button>
+          </div>
+          <div class="inline-row">
+            <input type="text" id="batchProtectHexInput" placeholder="Add hex (e.g. 6b4226)" maxlength="7" style="flex:1;">
+            <button type="button" class="secondary" id="batchProtectAddBtn" style="padding:6px 10px;">Add</button>
+          </div>
+          <div class="palette-list" id="batchProtectColorsList"></div>
+        </div>
+      </details>
+
+      <details class="protect-box" data-protect-id="batch-exclude-donor" ${openProtectPanels.has('batch-exclude-donor') ? 'open' : ''}>
+        <summary class="protect-header">
+          <span class="btn-icon">${ic('filter', 14)}<span id="batchDonorExcludeCountLabel">Exclude Donor Colors (${excludedDonorColors.size})</span></span>
+          ${ic('chevron-down', 14, 'accordion-chevron')}
+        </summary>
+        <div class="protect-body">
+          <div class="inline-row" style="justify-content:space-between;">
+            <span class="helper-note">Skip specific colors from the donor texture.</span>
+            <button type="button" class="secondary" id="clearBatchDonorExcludeBtn" style="padding:2px 8px; font-size:11px;">Clear</button>
+          </div>
+          <div class="palette-list" id="batchDonorExcludeColorsList"></div>
+        </div>
+      </details>
 
       <div class="helper-note" id="batchTransferPreview"></div>
       <button type="button" class="btn-icon" id="batchTransferApplyBtn" style="width:100%" ${selectedItems.length === 0 || !donorTexture ? 'disabled' : ''}>
@@ -1422,6 +1735,35 @@ async function renderInspector() {
     };
     document.getElementById('batchTransferApplyBtn').onclick = applyBatchColorTransfer;
 
+    const addBatchProtectedHex = () => {
+      const input = document.getElementById('batchProtectHexInput');
+      if (!input) return;
+      const norm = normalizeHexColor(input.value);
+      if (!norm) {
+        alert('Enter a valid 6-digit hex color (e.g. 6b4226 or #6b4226).');
+        return;
+      }
+      batchProtectedColors.add(norm);
+      input.value = '';
+      loadBatchProtectSwatches(selectedItems);
+    };
+    document.getElementById('batchProtectAddBtn').onclick = addBatchProtectedHex;
+    document.getElementById('batchProtectHexInput').onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        addBatchProtectedHex();
+      }
+    };
+    document.getElementById('clearBatchProtectedBtn').onclick = () => {
+      batchProtectedColors.clear();
+      loadBatchProtectSwatches(selectedItems);
+    };
+    document.getElementById('clearBatchDonorExcludeBtn').onclick = () => {
+      excludedDonorColors.clear();
+      loadDonorExcludeSwatches('batchDonorExcludeColorsList', 'batchDonorExcludeCountLabel');
+    };
+    bindProtectDetailsState(panel);
+
     document.getElementById('batchRenameMode').onchange = (e) => {
       batchRenameMode = e.target.value;
       syncBatchRenameInputs();
@@ -1445,13 +1787,16 @@ async function renderInspector() {
       batchBgColor = e.target.value;
       document.getElementById('batchBgHex').value = batchBgColor;
     };
-    document.getElementById('batchBgHex').oninput = (e) => {
-      const val = e.target.value.trim();
-      if (/^#[0-9a-fA-F]{6}$/.test(val)) {
-        batchBgColor = val.toLowerCase();
-        document.getElementById('batchBgPicker').value = batchBgColor;
+    const handleBatchHex = () => {
+      const norm = normalizeHexColor(document.getElementById('batchBgHex').value);
+      if (norm) {
+        batchBgColor = norm;
+        document.getElementById('batchBgHex').value = norm;
+        document.getElementById('batchBgPicker').value = norm;
       }
     };
+    document.getElementById('batchBgHex').oninput = handleBatchHex;
+    document.getElementById('batchBgHex').onpaste = () => setTimeout(handleBatchHex, 0);
     document.getElementById('batchBgMode').onchange = (e) => {
       batchBgMode = e.target.value;
     };
@@ -1467,6 +1812,8 @@ async function renderInspector() {
     updateBatchTransferPreview();
     syncBatchRenameInputs();
     renderBatchRenamePreview();
+    loadBatchProtectSwatches(selectedItems);
+    loadDonorExcludeSwatches('batchDonorExcludeColorsList', 'batchDonorExcludeCountLabel');
     return;
   }
 
@@ -1534,12 +1881,19 @@ async function renderInspector() {
     </button>
   `;
 
+  stopCompareAnimLoops();
   const previewHtml = `
     <div class="preview-row">
-      <img id="baseSourceImg" class="single-preview checkerboard" src="${imgUrl}">
-      <div class="tiling-grid checkerboard">
-        ${Array(9).fill(`<div style="background-image:url('${imgUrl}')"></div>`).join('')}
-      </div>
+      ${showAnimSection ? `
+        <img id="baseSourceImg" src="${imgUrl}" style="display:none;">
+        <canvas id="previewSingleCanvas" class="single-preview checkerboard" title="Animated single-frame preview"></canvas>
+        <canvas id="previewTilingCanvas" class="tiling-grid checkerboard" style="display:block; background:#121214;" title="Animated 3x3 tiling preview"></canvas>
+      ` : `
+        <img id="baseSourceImg" class="single-preview checkerboard" src="${imgUrl}">
+        <div class="tiling-grid checkerboard">
+          ${Array(9).fill(`<div style="background-image:url('${imgUrl}')"></div>`).join('')}
+        </div>
+      `}
       <div style="font-size:12px; color:var(--muted);">
         <div><strong style="color:#fff">${tex.width}x${tex.height}</strong> px</div>
         <div style="margin-top:4px;">Folder: ${escapeHtml(tex.category)}</div>
@@ -1612,6 +1966,17 @@ async function renderInspector() {
     </div>
   `;
 
+  const protectSwatchesHtml = palette.map((swatch) => {
+    const safeHex = escapeHtml(swatch.hex);
+    const isProt = protectedTransferColors.has(swatch.hex);
+    return `
+      <button type="button" class="protect-swatch ${isProt ? 'protected' : ''}" data-hex="${safeHex}" title="${swatch.count} px — click to ${isProt ? 'unprotect' : 'protect'}">
+        <span class="swatch-color" style="background:${safeHex}"></span>
+        <span>${safeHex}</span>
+      </button>
+    `;
+  }).join('');
+
   const transferHtml = `
     <div class="form-group" style="margin-bottom:0;">
       <label for="donorSelect">Pull color palette from:</label>
@@ -1626,6 +1991,36 @@ async function renderInspector() {
         Donor: ${donorTexture ? escapeHtml(donorTexture.path) : 'none'}
       </div>
     </div>
+
+    ${palette.length ? `
+      <details class="protect-box" data-protect-id="single-protect-base" ${openProtectPanels.has('single-protect-base') ? 'open' : ''}>
+        <summary class="protect-header">
+          <span class="btn-icon">${ic('shield', 14)}<span id="singleProtectCountLabel">Protect Base Colors (${protectedTransferColors.size})</span></span>
+          ${ic('chevron-down', 14, 'accordion-chevron')}
+        </summary>
+        <div class="protect-body">
+          <div class="inline-row" style="justify-content:space-between;">
+            <span class="helper-note">Keep base colors untouched during transfer (e.g. dirt edges).</span>
+            <button type="button" class="secondary" id="clearProtectedBtn" style="padding:2px 8px; font-size:11px;">Clear</button>
+          </div>
+          <div class="palette-list" id="protectColorsList">${protectSwatchesHtml}</div>
+        </div>
+      </details>
+    ` : ''}
+
+    <details class="protect-box" data-protect-id="single-exclude-donor" ${openProtectPanels.has('single-exclude-donor') ? 'open' : ''}>
+      <summary class="protect-header">
+        <span class="btn-icon">${ic('filter', 14)}<span id="donorExcludeCountLabel">Exclude Donor Colors (${excludedDonorColors.size})</span></span>
+        ${ic('chevron-down', 14, 'accordion-chevron')}
+      </summary>
+      <div class="protect-body">
+        <div class="inline-row" style="justify-content:space-between;">
+          <span class="helper-note">Skip specific colors from the donor texture.</span>
+          <button type="button" class="secondary" id="clearDonorExcludeBtn" style="padding:2px 8px; font-size:11px;">Clear</button>
+        </div>
+        <div class="palette-list" id="donorExcludeColorsList"></div>
+      </div>
+    </details>
 
     <div id="compareContainer"></div>
 
@@ -1735,6 +2130,46 @@ async function renderInspector() {
   document.getElementById('saveOrgBtn').onclick = saveOrganization;
   document.getElementById('deleteSingleBtn').onclick = deleteCurrentTexture;
 
+  const protectListEl = document.getElementById('protectColorsList');
+  if (protectListEl) {
+    protectListEl.querySelectorAll('.protect-swatch').forEach((btn) => {
+      btn.onclick = () => {
+        const hex = btn.dataset.hex;
+        if (!hex) return;
+        if (protectedTransferColors.has(hex)) {
+          protectedTransferColors.delete(hex);
+          btn.classList.remove('protected');
+        } else {
+          protectedTransferColors.add(hex);
+          btn.classList.add('protected');
+        }
+        const hdr = document.getElementById('singleProtectCountLabel');
+        if (hdr) hdr.textContent = `Protect Base Colors (${protectedTransferColors.size})`;
+        if (donorTexture) updateColorPreview();
+      };
+    });
+  }
+  const clearProtBtn = document.getElementById('clearProtectedBtn');
+  if (clearProtBtn) {
+    clearProtBtn.onclick = () => {
+      protectedTransferColors.clear();
+      document.querySelectorAll('#protectColorsList .protect-swatch').forEach((el) => el.classList.remove('protected'));
+      const hdr = document.getElementById('singleProtectCountLabel');
+      if (hdr) hdr.textContent = 'Protect Base Colors (0)';
+      if (donorTexture) updateColorPreview();
+    };
+  }
+  const clearDonorExclBtn = document.getElementById('clearDonorExcludeBtn');
+  if (clearDonorExclBtn) {
+    clearDonorExclBtn.onclick = () => {
+      excludedDonorColors.clear();
+      loadDonorExcludeSwatches('donorExcludeColorsList', 'donorExcludeCountLabel');
+      if (donorTexture) updateColorPreview();
+    };
+  }
+  bindProtectDetailsState(panel);
+  loadDonorExcludeSwatches('donorExcludeColorsList', 'donorExcludeCountLabel');
+
   // Bind palette swatches for quick single-color swap
   const paletteListEl = document.getElementById('paletteList');
   paletteListEl.querySelectorAll('.swatch').forEach((swatchEl) => {
@@ -1818,14 +2253,17 @@ function renderColorSwapBox(defaultSwapName) {
     scheduleSwapPreview();
   };
 
-  hexInput.oninput = () => {
-    const val = hexInput.value.trim();
-    if (/^#[0-9a-fA-F]{6}$/.test(val)) {
-      swapTargetColor = val.toLowerCase();
-      picker.value = swapTargetColor;
+  const handleSwapHex = () => {
+    const norm = normalizeHexColor(hexInput.value);
+    if (norm) {
+      swapTargetColor = norm;
+      hexInput.value = norm;
+      picker.value = norm;
       scheduleSwapPreview();
     }
   };
+  hexInput.oninput = handleSwapHex;
+  hexInput.onpaste = () => setTimeout(handleSwapHex, 0);
 
   document.getElementById('swapResetBtn').onclick = () => {
     swapSourceColor = null;
@@ -1849,7 +2287,7 @@ async function updateSwapPreview() {
     <div class="compare-box" style="margin-top:0;">
       <div class="compare-col">
         <span>Original</span>
-        <img class="checkerboard" src="${origUrl}">
+        <div id="swapOrigSlot"></div>
       </div>
       <div class="compare-col">
         <span>Swapped</span>
@@ -1870,21 +2308,23 @@ async function updateSwapPreview() {
   const data = await res.json();
 
   if (!selectedTexture || selectedTexture.path !== activePath) return;
+  const origSlot = document.getElementById('swapOrigSlot');
   const slot = document.getElementById('swapPreviewSlot');
-  if (!slot) return;
+  if (!origSlot || !slot) return;
 
   if (data.error) {
     slot.textContent = data.error;
     return;
   }
 
-  slot.innerHTML = `<img class="checkerboard preview-img" src="${data.preview_data_url}">`;
+  slot.style.padding = '0';
+  mountCompareImages(origSlot, slot, origUrl, data.preview_data_url, selectedTexture);
 }
 
 async function applyColorSwap(saveAsNew) {
   if (!selectedTexture || !swapSourceColor) return;
-  const target = document.getElementById('swapHexInput').value.trim();
-  if (!/^#[0-9a-fA-F]{6}$/.test(target)) {
+  const target = normalizeHexColor(document.getElementById('swapHexInput').value);
+  if (!target) {
     alert('Enter a valid hex color such as #ff8800.');
     return;
   }
@@ -1991,7 +2431,7 @@ async function updateAdjustPreview() {
     <div class="compare-box" style="margin-top:0;">
       <div class="compare-col">
         <span>Original</span>
-        <img class="checkerboard" src="${origUrl}">
+        <div id="adjOrigSlot"></div>
       </div>
       <div class="compare-col">
         <span>Adjusted</span>
@@ -2014,15 +2454,17 @@ async function updateAdjustPreview() {
   const data = await res.json();
 
   if (!selectedTexture || selectedTexture.path !== activePath) return;
+  const origSlot = document.getElementById('adjOrigSlot');
   const slot = document.getElementById('adjPreviewSlot');
-  if (!slot) return;
+  if (!origSlot || !slot) return;
 
   if (data.error) {
     slot.textContent = data.error;
     return;
   }
 
-  slot.innerHTML = `<img class="checkerboard preview-img" src="${data.preview_data_url}">`;
+  slot.style.padding = '0';
+  mountCompareImages(origSlot, slot, origUrl, data.preview_data_url, selectedTexture);
 }
 
 async function applyColorAdjustment(saveAsNew) {
@@ -2058,19 +2500,32 @@ async function applyColorAdjustment(saveAsNew) {
   if (updated) selectTexture(updated);
 }
 
-function samplePixelHexFromImg(imgEl, event) {
-  if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight) return null;
-  const rect = imgEl.getBoundingClientRect();
-  const px = Math.floor(((event.clientX - rect.left) / rect.width) * imgEl.naturalWidth);
-  const py = Math.floor(((event.clientY - rect.top) / rect.height) * imgEl.naturalHeight);
-  const cx = Math.max(0, Math.min(imgEl.naturalWidth - 1, px));
-  const cy = Math.max(0, Math.min(imgEl.naturalHeight - 1, py));
+function samplePixelHexFromEl(previewEl, event) {
+  if (!previewEl) return null;
+  if (previewEl.tagName && previewEl.tagName.toLowerCase() === 'canvas') {
+    const rect = previewEl.getBoundingClientRect();
+    const px = Math.floor(((event.clientX - rect.left) / rect.width) * previewEl.width);
+    const py = Math.floor(((event.clientY - rect.top) / rect.height) * previewEl.height);
+    const cx = Math.max(0, Math.min(previewEl.width - 1, px));
+    const cy = Math.max(0, Math.min(previewEl.height - 1, py));
+    const pixel = previewEl.getContext('2d').getImageData(cx, cy, 1, 1).data;
+    if (pixel[3] === 0) return null;
+    const toHex = (v) => v.toString(16).padStart(2, '0');
+    return `#${toHex(pixel[0])}${toHex(pixel[1])}${toHex(pixel[2])}`;
+  }
+
+  if (!previewEl.naturalWidth || !previewEl.naturalHeight) return null;
+  const rect = previewEl.getBoundingClientRect();
+  const px = Math.floor(((event.clientX - rect.left) / rect.width) * previewEl.naturalWidth);
+  const py = Math.floor(((event.clientY - rect.top) / rect.height) * previewEl.naturalHeight);
+  const cx = Math.max(0, Math.min(previewEl.naturalWidth - 1, px));
+  const cy = Math.max(0, Math.min(previewEl.naturalHeight - 1, py));
 
   const off = document.createElement('canvas');
-  off.width = imgEl.naturalWidth;
-  off.height = imgEl.naturalHeight;
+  off.width = previewEl.naturalWidth;
+  off.height = previewEl.naturalHeight;
   const ctx = off.getContext('2d');
-  ctx.drawImage(imgEl, 0, 0);
+  ctx.drawImage(previewEl, 0, 0);
   const pixel = ctx.getImageData(cx, cy, 1, 1).data;
   if (pixel[3] === 0) return null;
   const toHex = (v) => v.toString(16).padStart(2, '0');
@@ -2085,13 +2540,13 @@ function setPickingBgPixel(active) {
     if (previewDetails) previewDetails.open = true;
   }
   const btn = document.getElementById('bgPickFromPreviewBtn');
-  const sourceImg = document.getElementById('baseSourceImg');
+  const previewTarget = document.getElementById('previewSingleCanvas') || document.getElementById('baseSourceImg');
   if (btn) {
     btn.classList.toggle('active-mode', active);
     btn.innerHTML = `${ic('pipette', 14)}<span>${active ? 'Click Preview...' : 'Pick from Preview'}</span>`;
   }
-  if (sourceImg) {
-    sourceImg.classList.toggle('preview-pick-active', active);
+  if (previewTarget) {
+    previewTarget.classList.toggle('preview-pick-active', active);
   }
 }
 
@@ -2102,7 +2557,7 @@ function bindBgRemoverControls() {
   const tolSlider = document.getElementById('bgRemoveTolerance');
   const tolVal = document.getElementById('bgRemoveTolVal');
   const pickBtn = document.getElementById('bgPickFromPreviewBtn');
-  const sourceImg = document.getElementById('baseSourceImg');
+  const previewTarget = document.getElementById('previewSingleCanvas') || document.getElementById('baseSourceImg');
   if (!picker || !hexInput || !modeSelect || !tolSlider) return;
 
   const scheduleBgPreview = () => {
@@ -2118,12 +2573,12 @@ function bindBgRemoverControls() {
   };
 
   picker.oninput = () => applyBgHex(picker.value);
-  hexInput.oninput = () => {
-    const val = hexInput.value.trim();
-    if (/^#[0-9a-fA-F]{6}$/.test(val)) {
-      applyBgHex(val);
-    }
+  const handleBgHex = () => {
+    const norm = normalizeHexColor(hexInput.value);
+    if (norm) applyBgHex(norm);
   };
+  hexInput.oninput = handleBgHex;
+  hexInput.onpaste = () => setTimeout(handleBgHex, 0);
   modeSelect.onchange = () => {
     bgRemoveMode = modeSelect.value;
     scheduleBgPreview();
@@ -2143,10 +2598,10 @@ function bindBgRemoverControls() {
   if (pickBtn) {
     pickBtn.onclick = () => setPickingBgPixel(!isPickingBgPixel);
   }
-  if (sourceImg) {
-    sourceImg.onclick = (event) => {
+  if (previewTarget) {
+    previewTarget.onclick = (event) => {
       if (!isPickingBgPixel) return;
-      const sampled = samplePixelHexFromImg(sourceImg, event);
+      const sampled = samplePixelHexFromEl(previewTarget, event);
       setPickingBgPixel(false);
       if (!sampled) {
         alert('Clicked pixel is already transparent.');
@@ -2175,7 +2630,7 @@ async function updateBgRemovePreview() {
     <div class="compare-box" style="margin-top:0;">
       <div class="compare-col">
         <span>Original</span>
-        <img class="checkerboard" src="${origUrl}">
+        <div id="bgRemoveOrigSlot"></div>
       </div>
       <div class="compare-col">
         <span id="bgRemovePreviewLabel">Transparent</span>
@@ -2197,8 +2652,9 @@ async function updateBgRemovePreview() {
   const data = await res.json();
 
   if (!selectedTexture || selectedTexture.path !== activePath) return;
+  const origSlot = document.getElementById('bgRemoveOrigSlot');
   const slot = document.getElementById('bgRemovePreviewSlot');
-  if (!slot) return;
+  if (!origSlot || !slot) return;
 
   if (data.error) {
     slot.textContent = data.error;
@@ -2209,13 +2665,14 @@ async function updateBgRemovePreview() {
   if (label && typeof data.removed_pixels === 'number') {
     label.textContent = `Preview (-${data.removed_pixels} px)`;
   }
-  slot.innerHTML = `<img class="checkerboard preview-img" src="${data.preview_data_url}">`;
+  slot.style.padding = '0';
+  mountCompareImages(origSlot, slot, origUrl, data.preview_data_url, selectedTexture);
 }
 
 async function applyBgRemoval(saveAsNew) {
   if (!selectedTexture) return;
-  const hex = document.getElementById('bgRemoveHex').value.trim();
-  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) {
+  const hex = normalizeHexColor(document.getElementById('bgRemoveHex').value);
+  if (!hex) {
     alert('Enter a valid hex color such as #ffffff.');
     return;
   }
@@ -2265,7 +2722,11 @@ async function selectTexture(tex) {
 }
 
 function chooseDonorTexture(tex) {
+  const donorChanged = !donorTexture || donorTexture.path !== tex.path;
   donorTexture = tex;
+  if (donorChanged) {
+    excludedDonorColors.clear();
+  }
   setPickingDonor(false);
   syncCardSelectionClasses();
 
@@ -2295,9 +2756,11 @@ function chooseDonorTexture(tex) {
     const batchApplyBtn = document.getElementById('batchTransferApplyBtn');
     if (batchApplyBtn) batchApplyBtn.disabled = multiSelectedPaths.size === 0;
     updateBatchTransferPreview();
+    loadDonorExcludeSwatches('batchDonorExcludeColorsList', 'batchDonorExcludeCountLabel');
     return;
   }
 
+  loadDonorExcludeSwatches('donorExcludeColorsList', 'donorExcludeCountLabel');
   updateColorPreview();
 }
 
@@ -2329,7 +2792,7 @@ async function updateColorPreview() {
     <div class="compare-box">
       <div class="compare-col">
         <span id="origCompareLabel">Original</span>
-        <img class="checkerboard" src="${origUrl}">
+        <div id="transferOrigSlot"></div>
       </div>
       <div class="compare-col">
         <span id="previewCompareLabel">Preview (${escapeHtml(donorTexture.name)})</span>
@@ -2344,6 +2807,8 @@ async function updateColorPreview() {
     body: JSON.stringify({
       base_path: activeBasePath,
       palette_path: activeDonorPath,
+      protected_colors: Array.from(protectedTransferColors),
+      excluded_donor_colors: Array.from(excludedDonorColors),
     }),
   });
   const data = await res.json();
@@ -2352,8 +2817,9 @@ async function updateColorPreview() {
     return;
   }
 
+  const origSlot = document.getElementById('transferOrigSlot');
   const slot = document.getElementById('previewSlot');
-  if (!slot) return;
+  if (!origSlot || !slot) return;
 
   if (data.error) {
     slot.textContent = data.error;
@@ -2368,7 +2834,8 @@ async function updateColorPreview() {
   }
 
   currentPreviewUrl = data.preview_data_url;
-  slot.innerHTML = `<img class="checkerboard preview-img" src="${currentPreviewUrl}">`;
+  slot.style.padding = '0';
+  mountCompareImages(origSlot, slot, origUrl, currentPreviewUrl, selectedTexture);
 }
 
 async function saveOrganization() {
@@ -2518,6 +2985,8 @@ async function applyColorTransfer(saveAsNew) {
       palette_path: donorPath,
       save_as_new: saveAsNew,
       custom_name: customName,
+      protected_colors: Array.from(protectedTransferColors),
+      excluded_donor_colors: Array.from(excludedDonorColors),
     }),
   });
 

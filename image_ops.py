@@ -52,9 +52,23 @@ def _perceived_luminance(rgb: np.ndarray) -> np.ndarray:
 
 
 def compute_transferred_image(
-    base_path: Path, palette_path: Path
+    base_path: Path,
+    palette_path: Path,
+    protected_colors: list[str] | None = None,
+    excluded_donor_colors: list[str] | None = None,
 ) -> tuple[Image.Image, dict]:
     """Map donor colors onto a base texture using a matched-size luminance ramp."""
+    protected_rgb_set = {
+        parse_hex_color(c)
+        for c in (protected_colors or [])
+        if (c or "").strip()
+    }
+    excluded_donor_rgb_set = {
+        parse_hex_color(c)
+        for c in (excluded_donor_colors or [])
+        if (c or "").strip()
+    }
+
     with Image.open(base_path) as base_src:
         base_img = base_src.convert("RGBA")
     with Image.open(palette_path) as donor_src:
@@ -66,6 +80,18 @@ def compute_transferred_image(
     donor_pixels = donor_arr[donor_arr[:, :, 3] > 0][:, :3]
     if len(donor_pixels) == 0:
         raise ValueError("Donor texture has no visible pixels")
+
+    if excluded_donor_rgb_set:
+        keep_mask = np.ones(len(donor_pixels), dtype=bool)
+        for er, eg, eb in excluded_donor_rgb_set:
+            keep_mask &= ~(
+                (donor_pixels[:, 0] == er)
+                & (donor_pixels[:, 1] == eg)
+                & (donor_pixels[:, 2] == eb)
+            )
+        donor_pixels = donor_pixels[keep_mask]
+        if len(donor_pixels) == 0:
+            raise ValueError("All donor colors are excluded")
 
     # Deduplicate donor colors and sort deterministically from darkest to lightest
     unique_donor = np.unique(donor_pixels, axis=0)
@@ -82,10 +108,34 @@ def compute_transferred_image(
             "base_colors": 0,
             "donor_colors": int(m_donor),
             "result_colors": 0,
+            "protected_count": 0,
+            "transferred_colors": 0,
         }
 
-    # Deduplicate base visible colors so each tonal level maps cleanly without collapsing
-    base_visible_rgb = base_arr[alpha_mask][:, :3]
+    total_base_colors = len(np.unique(base_arr[alpha_mask][:, :3], axis=0))
+
+    # Exclude protected colors from replacement while keeping alpha untouched
+    protected_mask = np.zeros(base_arr.shape[:2], dtype=bool)
+    for pr, pg, pb in protected_rgb_set:
+        protected_mask |= (
+            alpha_mask
+            & (base_arr[:, :, 0] == pr)
+            & (base_arr[:, :, 1] == pg)
+            & (base_arr[:, :, 2] == pb)
+        )
+
+    transfer_mask = alpha_mask & ~protected_mask
+    if not np.any(transfer_mask):
+        return base_img, {
+            "base_colors": int(total_base_colors),
+            "donor_colors": int(m_donor),
+            "result_colors": int(total_base_colors),
+            "protected_count": int(len(protected_rgb_set)),
+            "transferred_colors": 0,
+        }
+
+    # Deduplicate transferable base visible colors so each tonal level maps cleanly
+    base_visible_rgb = base_arr[transfer_mask][:, :3]
     unique_base, inverse_idx = np.unique(
         base_visible_rgb, axis=0, return_inverse=True
     )
@@ -114,13 +164,16 @@ def compute_transferred_image(
     mapped_unique[base_order] = ramp_u8
 
     result_arr = base_arr.copy()
-    result_arr[alpha_mask, :3] = mapped_unique[inverse_idx]
+    result_arr[transfer_mask, :3] = mapped_unique[inverse_idx]
 
     result_colors = len(np.unique(result_arr[alpha_mask][:, :3], axis=0))
     stats = {
-        "base_colors": int(k_base),
+        "base_colors": int(total_base_colors),
         "donor_colors": int(m_donor),
         "result_colors": int(result_colors),
+        "protected_count": int(len(protected_rgb_set)),
+        "excluded_donor_count": int(len(excluded_donor_rgb_set)),
+        "transferred_colors": int(k_base),
     }
     return Image.fromarray(result_arr), stats
 
