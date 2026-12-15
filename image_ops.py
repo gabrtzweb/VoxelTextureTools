@@ -405,3 +405,391 @@ def compute_background_removed_image(
     result_arr = arr.copy()
     result_arr[remove_mask] = [0, 0, 0, 0]
     return Image.fromarray(result_arr), int(remove_mask.sum())
+
+
+def _iter_frame_slices(height: int, width: int) -> list[tuple[int, int]]:
+    """Split vertical sprite strips (H > W and H % W == 0) into square frame row slices."""
+    if width > 0 and height > width and height % width == 0:
+        return [(idx * width, (idx + 1) * width) for idx in range(height // width)]
+    return [(0, height)]
+
+
+def compute_reduced_palette_image(
+    image_path: Path,
+    mode: str = "target_count",
+    target_colors: int = 8,
+    merge_threshold: int = 18,
+) -> tuple[Image.Image, int, int]:
+    """
+    Reduce distinct visible colors via Median Cut quantization or Euclidean color merging
+    while keeping alpha transparency unchanged.
+    Returns (result_image, before_color_count, after_color_count).
+    """
+    with Image.open(image_path) as img:
+        rgba = img.convert("RGBA")
+
+    arr = np.array(rgba, dtype=np.uint8)
+    alpha = arr[:, :, 3]
+    visible_mask = alpha > 0
+
+    if not visible_mask.any():
+        return Image.fromarray(arr), 0, 0
+
+    visible_rgb = arr[visible_mask, :3]
+    unique_colors, inverse, counts = np.unique(
+        visible_rgb, axis=0, return_inverse=True, return_counts=True
+    )
+    before_colors = int(len(unique_colors))
+    result_arr = arr.copy()
+
+    if mode == "merge_similar":
+        threshold = max(0, min(120, int(merge_threshold)))
+        if threshold > 0 and before_colors > 1:
+            thresh_sq = float(threshold * threshold)
+            order = np.argsort(-counts, kind="mergesort")
+            cluster_sums: list[np.ndarray] = []
+            cluster_counts: list[int] = []
+            cluster_of_unique = np.zeros(before_colors, dtype=np.int32)
+
+            for idx in order:
+                color = unique_colors[idx].astype(np.float64)
+                px_count = int(counts[idx])
+                if cluster_sums:
+                    centroids = np.array(
+                        [s / c for s, c in zip(cluster_sums, cluster_counts)],
+                        dtype=np.float64,
+                    )
+                    dists = np.sum((centroids - color) ** 2, axis=1)
+                    best_cluster = int(np.argmin(dists))
+                    if float(dists[best_cluster]) <= thresh_sq:
+                        cluster_sums[best_cluster] += color * px_count
+                        cluster_counts[best_cluster] += px_count
+                        cluster_of_unique[idx] = best_cluster
+                        continue
+                new_cluster_id = len(cluster_sums)
+                cluster_sums.append(color * px_count)
+                cluster_counts.append(px_count)
+                cluster_of_unique[idx] = new_cluster_id
+
+            merged_palette = np.clip(
+                np.round([s / c for s, c in zip(cluster_sums, cluster_counts)]),
+                0,
+                255,
+            ).astype(np.uint8)
+            result_arr[visible_mask, :3] = merged_palette[cluster_of_unique[inverse]]
+    else:
+        clamped_target = max(2, min(64, int(target_colors)))
+        if before_colors > clamped_target:
+            num_visible = int(visible_rgb.shape[0])
+            strip_w = min(num_visible, 1024)
+            strip_h = (num_visible + strip_w - 1) // strip_w
+            packed = np.tile(visible_rgb[0], (strip_w * strip_h, 1)).astype(np.uint8)
+            packed[:num_visible] = visible_rgb
+            strip_img = Image.fromarray(
+                packed.reshape(strip_h, strip_w, 3), mode="RGB"
+            )
+            quantized = strip_img.quantize(
+                colors=clamped_target,
+                method=Image.Quantize.MEDIANCUT,
+                dither=Image.Dither.NONE,
+            ).convert("RGB")
+            q_arr = np.array(quantized, dtype=np.uint8).reshape(-1, 3)[:num_visible]
+            result_arr[visible_mask, :3] = q_arr
+
+    result_arr[:, :, 3] = alpha
+    after_colors = int(len(np.unique(result_arr[visible_mask, :3], axis=0)))
+    return Image.fromarray(result_arr), before_colors, after_colors
+
+
+def compute_subtle_variant_image(
+    image_path: Path,
+    seed: int = 1,
+    shift_x: int = 0,
+    shift_y: int = 0,
+    micro_swap: float = 0.15,
+    tone_jitter: float = 0.04,
+) -> Image.Image:
+    """
+    Generate a subtle surface-texture variant using wrapped offsets, local micro-grain swaps,
+    and mild per-pixel luminance jitter while preserving alpha.
+    """
+    with Image.open(image_path) as img:
+        rgba = img.convert("RGBA")
+
+    arr = np.array(rgba, dtype=np.uint8)
+    height, width = arr.shape[:2]
+    swap_strength = max(0.0, min(1.0, float(micro_swap)))
+    jitter_strength = max(0.0, min(0.25, float(tone_jitter)))
+    result_arr = arr.copy()
+
+    for frame_idx, (y0, y1) in enumerate(_iter_frame_slices(height, width)):
+        frame = result_arr[y0:y1, :, :].copy()
+        fh, fw = frame.shape[:2]
+        if shift_x or shift_y:
+            frame = np.roll(frame, shift=(int(shift_y), int(shift_x)), axis=(0, 1))
+
+        rng = np.random.default_rng(int(seed) + frame_idx * 9973)
+
+        if swap_strength > 0 and fh > 1 and fw > 1:
+            lum = _perceived_luminance(frame[:, :, :3].reshape(-1, 3)).reshape(fh, fw)
+            swapped = np.zeros((fh, fw), dtype=bool)
+            attempts = max(1, int(round(fh * fw * swap_strength * 0.45)))
+            ys = rng.integers(0, fh, size=attempts)
+            xs = rng.integers(0, fw, size=attempts)
+            dirs = rng.integers(0, 2, size=attempts)
+            for k in range(attempts):
+                y = int(ys[k])
+                x = int(xs[k])
+                ny, nx = ((y + 1) % fh, x) if dirs[k] == 0 else (y, (x + 1) % fw)
+                if swapped[y, x] or swapped[ny, nx]:
+                    continue
+                if frame[y, x, 3] == 0 or frame[ny, nx, 3] == 0:
+                    continue
+                if abs(int(frame[y, x, 3]) - int(frame[ny, nx, 3])) > 16:
+                    continue
+                if abs(float(lum[y, x]) - float(lum[ny, nx])) > 48.0:
+                    continue
+                tmp = frame[y, x].copy()
+                frame[y, x] = frame[ny, nx]
+                frame[ny, nx] = tmp
+                swapped[y, x] = True
+                swapped[ny, nx] = True
+
+        if jitter_strength > 0:
+            vis = frame[:, :, 3] > 0
+            factors = rng.uniform(
+                1.0 - jitter_strength, 1.0 + jitter_strength, size=(fh, fw, 1)
+            )
+            rgb_float = frame[:, :, :3].astype(np.float32) * factors
+            rgb_clamped = np.clip(np.round(rgb_float), 0, 255).astype(np.uint8)
+            frame[vis, :3] = rgb_clamped[vis]
+
+        result_arr[y0:y1, :, :] = frame
+
+    return Image.fromarray(result_arr)
+
+
+def compute_shape_variant_image(
+    image_path: Path,
+    seed: int = 1,
+    intensity: float = 0.35,
+    flip_h: bool = False,
+    shift_y: int = 0,
+) -> Image.Image:
+    """
+    Generate controlled silhouette variations for cut-out textures with transparent borders
+    (vegetation, crystals, corals, ores) via edge erosion/growth, optional H-flip, and Y nudge.
+    """
+    with Image.open(image_path) as img:
+        rgba = img.convert("RGBA")
+
+    arr = np.array(rgba, dtype=np.uint8)
+    height, width = arr.shape[:2]
+    eff_intensity = max(0.0, min(1.0, float(intensity)))
+    dy = int(shift_y)
+    result_arr = arr.copy()
+
+    for frame_idx, (y0, y1) in enumerate(_iter_frame_slices(height, width)):
+        frame = result_arr[y0:y1, :, :].copy()
+        fh, fw = frame.shape[:2]
+
+        if flip_h:
+            frame = frame[:, ::-1, :]
+
+        if dy != 0 and abs(dy) < fh:
+            shifted = np.zeros_like(frame)
+            if dy > 0:
+                shifted[dy:, :, :] = frame[: fh - dy, :, :]
+            else:
+                shifted[: fh + dy, :, :] = frame[-dy:, :, :]
+            frame = shifted
+
+        rng = np.random.default_rng(int(seed) + frame_idx * 9973)
+        if eff_intensity > 0 and fh >= 3 and fw >= 3:
+            orig = frame.copy()
+            alpha = orig[:, :, 3]
+            opaque = alpha > 0
+            erode_candidates: list[tuple[int, int]] = []
+            grow_candidates: list[tuple[int, int, list[tuple[int, int]]]] = []
+
+            for y in range(fh):
+                for x in range(fw):
+                    neighbors: list[tuple[int, int]] = []
+                    if y > 0:
+                        neighbors.append((y - 1, x))
+                    if y + 1 < fh:
+                        neighbors.append((y + 1, x))
+                    if x > 0:
+                        neighbors.append((y, x - 1))
+                    if x + 1 < fw:
+                        neighbors.append((y, x + 1))
+
+                    opaque_nb = [(ny, nx) for ny, nx in neighbors if opaque[ny, nx]]
+                    if opaque[y, x]:
+                        # Keep bottom root row anchored and protect 1px thin stems/tips with <=1 neighbor
+                        if y < fh - 1 and 1 <= len(opaque_nb) <= 3 and len(opaque_nb) < len(neighbors):
+                            erode_candidates.append((y, x))
+                    elif opaque_nb:
+                        # Avoid extending straight into top/bottom border clutter unless already near plant
+                        grow_candidates.append((y, x, opaque_nb))
+
+            max_erode = int(round(len(erode_candidates) * eff_intensity * 0.45))
+            if max_erode > 0 and erode_candidates:
+                perm = rng.permutation(len(erode_candidates))
+                eroded = 0
+                for idx in perm:
+                    if eroded >= max_erode:
+                        break
+                    ey, ex = erode_candidates[int(idx)]
+                    # Avoid leaving fewer than 4 opaque pixels total
+                    if int((frame[:, :, 3] > 0).sum()) <= 4:
+                        break
+                    frame[ey, ex] = [0, 0, 0, 0]
+                    eroded += 1
+
+            max_grow = int(round(len(grow_candidates) * eff_intensity * 0.35))
+            if max_grow > 0 and grow_candidates:
+                perm = rng.permutation(len(grow_candidates))
+                for idx in perm[:max_grow]:
+                    gy, gx, nb_list = grow_candidates[int(idx)]
+                    src_y, src_x = nb_list[int(rng.integers(0, len(nb_list)))]
+                    px = orig[src_y, src_x].astype(np.float32)
+                    shade = float(rng.uniform(0.94, 1.05))
+                    px[:3] = np.clip(np.round(px[:3] * shade), 0, 255)
+                    frame[gy, gx] = px.astype(np.uint8)
+
+        result_arr[y0:y1, :, :] = frame
+
+    return Image.fromarray(result_arr)
+
+
+def compute_smoothed_tiling_image(
+    image_path: Path,
+    edge_width: int = 2,
+    strength: float = 0.5,
+    mode: str = "palette_locked",
+    seed: int = 1,
+) -> tuple[Image.Image, int, int]:
+    """
+    Smooth opposing border and corner seams without introducing off-palette colors.
+    Modes:
+      - 'palette_locked': blend opposing seams then snap modified pixels to the nearest
+        color already present in the texture's visible palette.
+      - 'dither_stitch': checkerboard-weighted pixel stitching across opposing borders
+        (zero RGB averaging, zero blur, zero new colors).
+    Returns (result_image, before_color_count, after_color_count).
+    """
+    with Image.open(image_path) as img:
+        rgba = img.convert("RGBA")
+
+    arr = np.array(rgba, dtype=np.uint8)
+    height, width = arr.shape[:2]
+    alpha_full = arr[:, :, 3]
+    visible_full = alpha_full > 0
+    if not visible_full.any():
+        return Image.fromarray(arr), 0, 0
+
+    existing_palette = np.unique(arr[visible_full, :3], axis=0)
+    before_colors = int(len(existing_palette))
+    eff_strength = max(0.0, min(1.0, float(strength)))
+    if eff_strength <= 0:
+        return Image.fromarray(arr), before_colors, before_colors
+
+    palette_float = existing_palette.astype(np.float32)
+    result_arr = arr.copy()
+
+    for frame_idx, (y0, y1) in enumerate(_iter_frame_slices(height, width)):
+        orig = result_arr[y0:y1, :, :]
+        fh, fw = orig.shape[:2]
+        max_band = max(1, min(fh, fw) // 2)
+        band = max(1, min(max_band, int(edge_width)))
+        alpha = orig[:, :, 3]
+
+        if mode == "dither_stitch":
+            rng = np.random.default_rng(int(seed) + frame_idx * 9973)
+            work = orig[:, :, :3].copy()
+
+            # Pass 1: Horizontal opposing edges
+            for d in range(band):
+                lx, rx = d, fw - 1 - d
+                if lx >= rx:
+                    break
+                base_prob = eff_strength * 0.55 * ((band - d) / float(band))
+                for y in range(fh):
+                    if alpha[y, lx] == 0 or alpha[y, rx] == 0:
+                        continue
+                    even = (y + d) % 2 == 0
+                    prob = min(0.95, base_prob * (1.25 if even else 0.75))
+                    if float(rng.random()) < prob:
+                        if even:
+                            work[y, lx] = orig[y, rx, :3]
+                        else:
+                            work[y, rx] = orig[y, lx, :3]
+
+            # Pass 2: Vertical opposing edges (read from horizontal snapshot so corners inherit pass 1)
+            h_snap = work.copy()
+            for d in range(band):
+                ty, by = d, fh - 1 - d
+                if ty >= by:
+                    break
+                base_prob = eff_strength * 0.55 * ((band - d) / float(band))
+                for x in range(fw):
+                    if alpha[ty, x] == 0 or alpha[by, x] == 0:
+                        continue
+                    even = (x + d) % 2 == 0
+                    prob = min(0.95, base_prob * (1.25 if even else 0.75))
+                    if float(rng.random()) < prob:
+                        if even:
+                            work[ty, x] = h_snap[by, x]
+                        else:
+                            work[by, x] = h_snap[ty, x]
+
+            result_arr[y0:y1, :, :3] = work
+            result_arr[y0:y1, :, 3] = alpha
+        else:
+            # Default: 'palette_locked' — harmonize linearly then snap modified pixels to existing palette
+            work = orig[:, :, :3].astype(np.float32)
+            modified = np.zeros((fh, fw), dtype=bool)
+
+            for d in range(band):
+                w = eff_strength * 0.5 * ((band - d) / float(band))
+                lx, rx = d, fw - 1 - d
+                if lx >= rx:
+                    break
+                both_vis = (alpha[:, lx] > 0) & (alpha[:, rx] > 0)
+                if both_vis.any():
+                    l_rgb = work[both_vis, lx, :].copy()
+                    r_rgb = work[both_vis, rx, :].copy()
+                    work[both_vis, lx, :] = l_rgb * (1.0 - w) + r_rgb * w
+                    work[both_vis, rx, :] = r_rgb * (1.0 - w) + l_rgb * w
+                    modified[both_vis, lx] = True
+                    modified[both_vis, rx] = True
+
+            for d in range(band):
+                w = eff_strength * 0.5 * ((band - d) / float(band))
+                ty, by = d, fh - 1 - d
+                if ty >= by:
+                    break
+                both_vis = (alpha[ty, :] > 0) & (alpha[by, :] > 0)
+                if both_vis.any():
+                    t_rgb = work[ty, both_vis, :].copy()
+                    b_rgb = work[by, both_vis, :].copy()
+                    work[ty, both_vis, :] = t_rgb * (1.0 - w) + b_rgb * w
+                    work[by, both_vis, :] = b_rgb * (1.0 - w) + t_rgb * w
+                    modified[ty, both_vis] = True
+                    modified[by, both_vis] = True
+
+            out_rgb = orig[:, :, :3].copy()
+            snap_mask = modified & (alpha > 0)
+            if snap_mask.any():
+                target_rgb = work[snap_mask]  # (N, 3) float32
+                diff = target_rgb[:, None, :] - palette_float[None, :, :]
+                dists = np.sum(diff * diff, axis=2)
+                nearest_idx = np.argmin(dists, axis=1)
+                out_rgb[snap_mask] = existing_palette[nearest_idx]
+
+            result_arr[y0:y1, :, :3] = out_rgb
+            result_arr[y0:y1, :, 3] = alpha
+
+    after_colors = int(len(np.unique(result_arr[visible_full, :3], axis=0)))
+    return Image.fromarray(result_arr), before_colors, after_colors

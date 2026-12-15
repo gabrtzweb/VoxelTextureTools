@@ -105,14 +105,16 @@ button:hover { background: var(--accent-hover); }
 button.secondary { background: #27272a; }
 button.secondary:hover { background: #3f3f46; }
 button.active-mode { background: var(--donor); color: #111; }
+button.active-mode:hover { background: #fbbf24; color: #111; }
 button.active-multi { background: var(--multi); color: #06281e; }
+button.active-multi:hover { background: #34d399; color: #06281e; }
 button.active-toggle {
-  background: rgba(59, 130, 246, 0.22);
-  color: #93c5fd;
-  border: 1px solid rgba(59, 130, 246, 0.45);
+  background: #27272a;
+  color: #fff;
+  border: 1px solid #52525b;
 }
 button.active-toggle:hover {
-  background: rgba(59, 130, 246, 0.34);
+  background: #3f3f46;
 }
 button.danger { background: var(--danger); color: #fff; }
 button.danger:hover { background: var(--danger-hover); }
@@ -408,10 +410,25 @@ aside {
 
 .inspector-top {
   display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  padding-bottom: 2px;
+}
+
+.inspector-actions {
+  display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding-bottom: 6px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inspector-filename {
+  font-size: 14px;
+  font-weight: 700;
+  color: #fff;
+  word-break: break-all;
+  padding: 0 2px;
 }
 
 .empty-state {
@@ -859,6 +876,26 @@ button:disabled {
 .search-wrap input {
   width: 100%;
   padding-left: 32px;
+  padding-right: 30px;
+}
+
+.search-clear-btn {
+  position: absolute;
+  right: 6px;
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  padding: 3px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.search-clear-btn:hover {
+  background: #27272a;
+  color: #fff;
 }
 
 /* Collapsible Accordion Sections */
@@ -1089,4 +1126,29 @@ button:disabled {
   border-color: var(--donor);
   background: rgba(245, 158, 11, 0.16);
   color: #fcd34d;
+}
+
+.editor-tool-group-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.7px;
+  color: var(--muted);
+  font-weight: 700;
+  margin-top: 2px;
+}
+
+.editor-transform-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.editor-bg-preview {
+  width: 96px;
+  height: 96px;
+  image-rendering: pixelated;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  align-self: center;
 }

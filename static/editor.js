@@ -21,7 +21,7 @@
     activeAlpha: 255,
     bucketTolerance: 0,
     rectFilled: false,
-    showGrid: true,
+    showGrid: false,
     zoom: 16,
     palette: [],
     recentColors: [],
@@ -32,6 +32,11 @@
     lastPt: null,
     hoverPt: null,
     previewPoints: [],
+    selection: null, // { x, y, w, h }
+    isSelectingBg: false,
+    bgColor: '#ffffff',
+    bgMode: 'flood',
+    bgTolerance: 0,
   };
 
   function normalizeHexColor(raw) {
@@ -346,12 +351,28 @@
       ctx.stroke();
     }
 
+    // Draw rectangular selection marquee
+    if (state.selection && state.selection.w > 0 && state.selection.h > 0) {
+      const sx = state.selection.x * zoom + 0.5;
+      const sy = state.selection.y * zoom + 0.5;
+      const sw = state.selection.w * zoom - 1;
+      const sh = state.selection.h * zoom - 1;
+      ctx.save();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+      ctx.strokeRect(sx, sy, sw, sh);
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = '#ffffff';
+      ctx.strokeRect(sx, sy, sw, sh);
+      ctx.restore();
+    }
+
     // Draw hover cursor outline
     if (state.hoverPt) {
       const [hx, hy] = state.hoverPt;
       const size = (state.tool === 'pencil' || state.tool === 'eraser') ? state.brushSize : 1;
       const startOffset = -Math.floor((size - 1) / 2);
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.strokeStyle = state.isSelectingBg ? '#f59e0b' : 'rgba(255, 255, 255, 0.85)';
       ctx.lineWidth = 1;
       ctx.strokeRect(
         (hx + startOffset) * zoom + 0.5,
@@ -368,7 +389,268 @@
     const infoEl = document.getElementById('editorStatusInfo');
     if (!infoEl) return;
     const coords = state.hoverPt ? `X: ${state.hoverPt[0]}, Y: ${state.hoverPt[1]}` : 'X: -, Y: -';
-    infoEl.textContent = `${coords} | View: ${state.viewWidth}x${state.viewHeight}px (Full: ${state.fullWidth}x${state.fullHeight}px)`;
+    const selInfo = state.selection ? ` | Sel: ${state.selection.w}x${state.selection.h}` : '';
+    infoEl.textContent = `${coords}${selInfo} | View: ${state.viewWidth}x${state.viewHeight}px (Full: ${state.fullWidth}x${state.fullHeight}px)`;
+  }
+
+  function syncSelectionUi() {
+    const box = document.getElementById('editorSelectionActions');
+    const lbl = document.getElementById('editorSelectionLabel');
+    if (box) {
+      box.style.display = state.selection ? 'flex' : 'none';
+    }
+    if (lbl && state.selection) {
+      lbl.textContent = `Selection (${state.selection.w}x${state.selection.h})`;
+    }
+  }
+
+  function clearSelectionBox() {
+    state.selection = null;
+    syncSelectionUi();
+    renderCanvas();
+  }
+
+  function clearSelectedPixels() {
+    if (!state.selection) return;
+    const { x, y, w, h } = state.selection;
+    for (let dy = 0; dy < h; dy += 1) {
+      for (let dx = 0; dx < w; dx += 1) {
+        setPixelAt(x + dx, y + dy, [0, 0, 0, 0]);
+      }
+    }
+    pushHistory();
+    renderCanvas();
+    updateEditorBgPreview();
+  }
+
+  function fillSelectedPixels() {
+    if (!state.selection) return;
+    const { x, y, w, h } = state.selection;
+    const rgba = hexToRgba(state.activeColor);
+    pushRecentColor(state.activeColor);
+    for (let dy = 0; dy < h; dy += 1) {
+      for (let dx = 0; dx < w; dx += 1) {
+        setPixelAt(x + dx, y + dy, rgba);
+      }
+    }
+    pushHistory();
+    renderCanvas();
+    updateEditorBgPreview();
+  }
+
+  function getActiveTransformBounds() {
+    if (state.selection && state.selection.w > 0 && state.selection.h > 0) {
+      return state.selection;
+    }
+    return { x: 0, y: 0, w: state.viewWidth, h: state.viewHeight };
+  }
+
+  function flipRegion(axis) {
+    const { x, y, w, h } = getActiveTransformBounds();
+    if (w <= 0 || h <= 0) return;
+    const copy = [];
+    for (let dy = 0; dy < h; dy += 1) {
+      const row = [];
+      for (let dx = 0; dx < w; dx += 1) {
+        row.push(getPixelAt(x + dx, y + dy));
+      }
+      copy.push(row);
+    }
+
+    for (let dy = 0; dy < h; dy += 1) {
+      for (let dx = 0; dx < w; dx += 1) {
+        const srcX = axis === 'h' ? (w - 1 - dx) : dx;
+        const srcY = axis === 'v' ? (h - 1 - dy) : dy;
+        setPixelAt(x + dx, y + dy, copy[srcY][srcX]);
+      }
+    }
+    pushHistory();
+    renderCanvas();
+    updateEditorBgPreview();
+  }
+
+  function rotate90CW() {
+    const { x, y, w, h } = getActiveTransformBounds();
+    if (w <= 0 || h <= 0) return;
+    if (w !== h) {
+      alert(`Rotate 90\u00b0 requires a square area (current: ${w}x${h}). Select a single square frame or square region first.`);
+      return;
+    }
+    const copy = [];
+    for (let dy = 0; dy < h; dy += 1) {
+      const row = [];
+      for (let dx = 0; dx < w; dx += 1) {
+        row.push(getPixelAt(x + dx, y + dy));
+      }
+      copy.push(row);
+    }
+
+    for (let dy = 0; dy < h; dy += 1) {
+      for (let dx = 0; dx < w; dx += 1) {
+        setPixelAt(x + dx, y + dy, copy[h - 1 - dx][dy]);
+      }
+    }
+    pushHistory();
+    renderCanvas();
+    updateEditorBgPreview();
+  }
+
+  function wrapHalfOffset() {
+    const { x, y, w, h } = getActiveTransformBounds();
+    if (w <= 1 && h <= 1) return;
+    const halfX = Math.floor(w / 2);
+    const halfY = Math.floor(h / 2);
+    const copy = [];
+    for (let dy = 0; dy < h; dy += 1) {
+      const row = [];
+      for (let dx = 0; dx < w; dx += 1) {
+        row.push(getPixelAt(x + dx, y + dy));
+      }
+      copy.push(row);
+    }
+
+    for (let dy = 0; dy < h; dy += 1) {
+      const srcY = (dy + halfY) % h;
+      for (let dx = 0; dx < w; dx += 1) {
+        const srcX = (dx + halfX) % w;
+        setPixelAt(x + dx, y + dy, copy[srcY][srcX]);
+      }
+    }
+    pushHistory();
+    renderCanvas();
+    updateEditorBgPreview();
+  }
+
+  function setBgPickingMode(active) {
+    state.isSelectingBg = active;
+    const btn = document.getElementById('editorBgPickBtn');
+    if (btn) {
+      btn.classList.toggle('active-mode', active);
+      const span = btn.querySelector('span');
+      if (span) span.textContent = active ? 'Click Canvas...' : 'Pick from Canvas';
+    }
+    renderCanvas();
+  }
+
+  function computeBgRemovalMask() {
+    const w = state.viewWidth;
+    const h = state.viewHeight;
+    const norm = normalizeHexColor(state.bgColor);
+    if (!norm || w <= 0 || h <= 0) return null;
+    const [br, bg, bb] = hexToRgba(norm, 255);
+    const tol = Math.max(0, Math.min(255, state.bgTolerance));
+
+    const matchAt = (px, py) => {
+      const [r, g, b, a] = getPixelAt(px, py);
+      if (a === 0) return false;
+      return (
+        Math.abs(r - br) <= tol
+        && Math.abs(g - bg) <= tol
+        && Math.abs(b - bb) <= tol
+      );
+    };
+
+    const removeMask = new Uint8Array(w * h);
+    let removedCount = 0;
+
+    if (state.bgMode === 'global') {
+      for (let py = 0; py < h; py += 1) {
+        for (let px = 0; px < w; px += 1) {
+          if (matchAt(px, py)) {
+            removeMask[py * w + px] = 1;
+            removedCount += 1;
+          }
+        }
+      }
+      return { removeMask, removedCount };
+    }
+
+    const queue = [];
+    const enqueue = (px, py) => {
+      if (px < 0 || px >= w || py < 0 || py >= h) return;
+      const idx = py * w + px;
+      if (removeMask[idx]) return;
+      if (matchAt(px, py)) {
+        removeMask[idx] = 1;
+        removedCount += 1;
+        queue.push([px, py]);
+      }
+    };
+
+    for (let px = 0; px < w; px += 1) {
+      enqueue(px, 0);
+      if (h > 1) enqueue(px, h - 1);
+    }
+    for (let py = 1; py < h - 1; py += 1) {
+      enqueue(0, py);
+      if (w > 1) enqueue(w - 1, py);
+    }
+
+    let head = 0;
+    while (head < queue.length) {
+      const [cx, cy] = queue[head++];
+      enqueue(cx - 1, cy);
+      enqueue(cx + 1, cy);
+      enqueue(cx, cy - 1);
+      enqueue(cx, cy + 1);
+    }
+
+    return { removeMask, removedCount };
+  }
+
+  function updateEditorBgPreview() {
+    const previewCanvas = document.getElementById('editorBgPreviewCanvas');
+    const infoEl = document.getElementById('editorBgPreviewInfo');
+    if (!previewCanvas || !state.pixels) return;
+    const res = computeBgRemovalMask();
+    if (!res) return;
+
+    const w = state.viewWidth;
+    const h = state.viewHeight;
+    previewCanvas.width = w;
+    previewCanvas.height = h;
+    const ctx = previewCanvas.getContext('2d');
+    const slice = new Uint8ClampedArray(w * h * 4);
+    for (let py = 0; py < h; py += 1) {
+      for (let px = 0; px < w; px += 1) {
+        const outIdx = (py * w + px) * 4;
+        if (res.removeMask[py * w + px]) {
+          slice[outIdx] = 0;
+          slice[outIdx + 1] = 0;
+          slice[outIdx + 2] = 0;
+          slice[outIdx + 3] = 0;
+        } else {
+          const [r, g, b, a] = getPixelAt(px, py);
+          slice[outIdx] = r;
+          slice[outIdx + 1] = g;
+          slice[outIdx + 2] = b;
+          slice[outIdx + 3] = a;
+        }
+      }
+    }
+    ctx.putImageData(new ImageData(slice, w, h), 0, 0);
+    if (infoEl) infoEl.textContent = `Preview (-${res.removedCount} px)`;
+  }
+
+  function applyEditorBgRemoval() {
+    const res = computeBgRemovalMask();
+    if (!res) return;
+    if (res.removedCount === 0) {
+      alert('No matching pixels found to remove.');
+      return;
+    }
+    const w = state.viewWidth;
+    const h = state.viewHeight;
+    for (let py = 0; py < h; py += 1) {
+      for (let px = 0; px < w; px += 1) {
+        if (res.removeMask[py * w + px]) {
+          setPixelAt(px, py, [0, 0, 0, 0]);
+        }
+      }
+    }
+    pushHistory();
+    renderCanvas();
+    updateEditorBgPreview();
   }
 
   function canvasEventToPixel(event) {
@@ -386,6 +668,23 @@
     if (event.button !== 0) return;
     const [x, y] = canvasEventToPixel(event);
 
+    if (state.isSelectingBg) {
+      const [r, g, b, a] = getPixelAt(x, y);
+      setBgPickingMode(false);
+      if (a === 0) {
+        alert('Clicked pixel is already transparent.');
+        return;
+      }
+      const picked = rgbaToHex(r, g, b);
+      state.bgColor = picked;
+      const bgPicker = document.getElementById('editorBgColorPicker');
+      const bgHex = document.getElementById('editorBgColorHex');
+      if (bgPicker) bgPicker.value = picked;
+      if (bgHex) bgHex.value = picked;
+      updateEditorBgPreview();
+      return;
+    }
+
     if (state.tool === 'eyedropper') {
       const [r, g, b, a] = getPixelAt(x, y);
       if (a > 0) {
@@ -401,6 +700,7 @@
         pushRecentColor(state.activeColor);
         pushHistory();
         renderCanvas();
+        updateEditorBgPreview();
       }
       return;
     }
@@ -409,7 +709,11 @@
     state.startPt = [x, y];
     state.lastPt = [x, y];
 
-    if (state.tool === 'pencil' || state.tool === 'eraser') {
+    if (state.tool === 'select') {
+      state.selection = { x, y, w: 1, h: 1 };
+      syncSelectionUi();
+      renderCanvas();
+    } else if (state.tool === 'pencil' || state.tool === 'eraser') {
       const rgba = state.tool === 'eraser' ? [0, 0, 0, 0] : hexToRgba(state.activeColor);
       if (state.tool === 'pencil') pushRecentColor(state.activeColor);
       stampBrush(x, y, rgba, state.brushSize);
@@ -429,7 +733,15 @@
       return;
     }
 
-    if (state.tool === 'pencil' || state.tool === 'eraser') {
+    if (state.tool === 'select') {
+      const x0 = Math.min(state.startPt[0], x);
+      const y0 = Math.min(state.startPt[1], y);
+      const x1 = Math.max(state.startPt[0], x);
+      const y1 = Math.max(state.startPt[1], y);
+      state.selection = { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+      syncSelectionUi();
+      renderCanvas();
+    } else if (state.tool === 'pencil' || state.tool === 'eraser') {
       const rgba = state.tool === 'eraser' ? [0, 0, 0, 0] : hexToRgba(state.activeColor);
       const pts = getLinePoints(state.lastPt[0], state.lastPt[1], x, y);
       pts.forEach(([px, py]) => stampBrush(px, py, rgba, state.brushSize));
@@ -448,6 +760,12 @@
     if (!state.isDrawing) return;
     state.isDrawing = false;
 
+    if (state.tool === 'select') {
+      syncSelectionUi();
+      renderCanvas();
+      return;
+    }
+
     if ((state.tool === 'line' || state.tool === 'rect') && state.previewPoints.length > 0) {
       const rgba = hexToRgba(state.activeColor);
       pushRecentColor(state.activeColor);
@@ -457,6 +775,7 @@
 
     pushHistory();
     renderCanvas();
+    updateEditorBgPreview();
   }
 
   function selectTool(toolName) {
@@ -550,6 +869,14 @@
   function onKeyDown(event) {
     if (!state.isOpen) return;
     if (event.key === 'Escape') {
+      if (state.isSelectingBg) {
+        setBgPickingMode(false);
+        return;
+      }
+      if (state.selection) {
+        clearSelectionBox();
+        return;
+      }
       close();
       return;
     }
@@ -571,8 +898,20 @@
       redo();
       return;
     }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'd') {
+      if (state.selection) {
+        event.preventDefault();
+        clearSelectionBox();
+      }
+      return;
+    }
 
     if (inInput) return;
+    if ((event.key === 'Delete' || event.key === 'Backspace') && state.selection) {
+      event.preventDefault();
+      clearSelectedPixels();
+      return;
+    }
     const key = event.key.toLowerCase();
     if (key === 'b') selectTool('pencil');
     else if (key === 'e') selectTool('eraser');
@@ -580,6 +919,7 @@
     else if (key === 'g') selectTool('bucket');
     else if (key === 'l') selectTool('line');
     else if (key === 'r') selectTool('rect');
+    else if (key === 'm') selectTool('select');
   }
 
   function mountModalHtml() {
@@ -628,6 +968,25 @@
             <button type="button" class="secondary btn-icon editor-tool-btn" data-tool="bucket" title="Flood Fill (G)">${ic('paint-bucket', 15)}<span>Fill (G)</span></button>
             <button type="button" class="secondary btn-icon editor-tool-btn" data-tool="line" title="Line (L)">${ic('slash', 15)}<span>Line (L)</span></button>
             <button type="button" class="secondary btn-icon editor-tool-btn" data-tool="rect" title="Rectangle (R)">${ic('square', 15)}<span>Rect (R)</span></button>
+            <button type="button" class="secondary btn-icon editor-tool-btn" data-tool="select" title="Rectangular Selection (M)">${ic('box-select', 15)}<span>Select (M)</span></button>
+
+            <div class="check-divider"></div>
+
+            <div class="editor-tool-group-label">Transform</div>
+            <div class="editor-transform-row">
+              <button type="button" class="secondary btn-icon editor-tool-btn" id="editorFlipHBtn" title="Flip Horizontal">${ic('flip-horizontal-2', 14)}<span>Flip H</span></button>
+              <button type="button" class="secondary btn-icon editor-tool-btn" id="editorFlipVBtn" title="Flip Vertical">${ic('flip-vertical-2', 14)}<span>Flip V</span></button>
+              <button type="button" class="secondary btn-icon editor-tool-btn" id="editorRotateBtn" title="Rotate 90 degrees clockwise">${ic('rotate-cw', 14)}<span>Rotate 90&deg;</span></button>
+              <button type="button" class="secondary btn-icon editor-tool-btn" id="editorWrapHalfBtn" title="Shift pixels by 50% (wrap) to inspect and paint tiling seams">${ic('grid-3x3', 14)}<span>Wrap 50%</span></button>
+            </div>
+
+            <div id="editorSelectionActions" class="editor-transform-row" style="display:none;">
+              <div class="check-divider"></div>
+              <div class="editor-tool-group-label" id="editorSelectionLabel">Selection</div>
+              <button type="button" class="secondary btn-icon editor-tool-btn" id="editorSelFillBtn" title="Fill selection with active color">${ic('paint-bucket', 14)}<span>Fill Sel</span></button>
+              <button type="button" class="secondary btn-icon editor-tool-btn" id="editorSelClearBtn" title="Clear selection to transparent (Del)">${ic('eraser', 14)}<span>Clear Sel</span></button>
+              <button type="button" class="secondary btn-icon editor-tool-btn" id="editorSelDeselectBtn" title="Deselect (Esc)">${ic('x', 14)}<span>Deselect</span></button>
+            </div>
 
             <div class="check-divider"></div>
 
@@ -682,6 +1041,38 @@
               <div class="mini-palette" id="editorRecentSwatches"></div>
             </div>
 
+            <details class="protect-box" id="editorBgRemoveBox">
+              <summary class="protect-header">
+                <span class="btn-icon">${ic('eraser', 14)}<span>Remove Background</span></span>
+                ${ic('chevron-down', 14, 'accordion-chevron')}
+              </summary>
+              <div class="protect-body">
+                <div class="color-picker-row">
+                  <input type="color" id="editorBgColorPicker" value="${state.bgColor}">
+                  <input type="text" id="editorBgColorHex" value="${state.bgColor}" maxlength="7" style="flex:1;" placeholder="#rrggbb">
+                </div>
+                <button type="button" class="secondary btn-icon" id="editorBgPickBtn" style="width:100%;">${ic('pipette', 14)}<span>Pick from Canvas</span></button>
+                <div class="mini-palette" id="editorBgSwatches"></div>
+                <div class="form-group" style="margin-bottom:0;">
+                  <label for="editorBgModeSelect">Removal mode</label>
+                  <select id="editorBgModeSelect" style="width:100%;">
+                    <option value="flood" ${state.bgMode === 'flood' ? 'selected' : ''}>Flood fill from edges</option>
+                    <option value="global" ${state.bgMode === 'global' ? 'selected' : ''}>Global color match</option>
+                  </select>
+                </div>
+                <div class="slider-row" style="grid-template-columns: 62px 1fr 32px;">
+                  <label for="editorBgTolSlider">Tolerance</label>
+                  <input type="range" id="editorBgTolSlider" min="0" max="100" step="1" value="${state.bgTolerance}">
+                  <span class="slider-value" id="editorBgTolVal">${state.bgTolerance}</span>
+                </div>
+                <div class="compare-col" style="gap:4px;">
+                  <span id="editorBgPreviewInfo">Preview</span>
+                  <canvas id="editorBgPreviewCanvas" class="checkerboard editor-bg-preview"></canvas>
+                </div>
+                <button type="button" class="btn-icon" id="editorBgApplyBtn" style="width:100%;">${ic('eraser', 14)}<span>Apply to Canvas</span></button>
+              </div>
+            </details>
+
             <div class="check-divider"></div>
 
             <div class="form-group" style="margin-bottom:0;">
@@ -700,17 +1091,28 @@
       </div>
     `;
 
-    document.querySelectorAll('.editor-tool-btn').forEach((btn) => {
+    document.querySelectorAll('.editor-tool-btn[data-tool]').forEach((btn) => {
       btn.onclick = () => selectTool(btn.dataset.tool);
     });
+
+    document.getElementById('editorFlipHBtn').onclick = () => flipRegion('h');
+    document.getElementById('editorFlipVBtn').onclick = () => flipRegion('v');
+    document.getElementById('editorRotateBtn').onclick = rotate90CW;
+    document.getElementById('editorWrapHalfBtn').onclick = wrapHalfOffset;
+    document.getElementById('editorSelFillBtn').onclick = fillSelectedPixels;
+    document.getElementById('editorSelClearBtn').onclick = clearSelectedPixels;
+    document.getElementById('editorSelDeselectBtn').onclick = clearSelectionBox;
 
     const frameSel = document.getElementById('editorFrameSelect');
     if (frameSel) {
       frameSel.onchange = (e) => {
         state.activeFrame = e.target.value === 'all' ? 'all' : parseInt(e.target.value, 10);
+        state.selection = null;
+        syncSelectionUi();
         computeActiveViewBounds();
         autoFitZoom();
         renderCanvas();
+        updateEditorBgPreview();
       };
     }
 
@@ -777,10 +1179,57 @@
       renderCanvas();
     });
 
+    // Bind Remove Background inside editor
+    const bgPicker = document.getElementById('editorBgColorPicker');
+    const bgHex = document.getElementById('editorBgColorHex');
+    const bgModeSel = document.getElementById('editorBgModeSelect');
+    const bgTol = document.getElementById('editorBgTolSlider');
+    const bgTolVal = document.getElementById('editorBgTolVal');
+    const bgSwatches = document.getElementById('editorBgSwatches');
+
+    const applyBgColorValue = (hex) => {
+      state.bgColor = hex.toLowerCase();
+      bgPicker.value = state.bgColor;
+      bgHex.value = state.bgColor;
+      updateEditorBgPreview();
+    };
+
+    if (bgSwatches) {
+      bgSwatches.innerHTML = state.palette.slice(0, 12).map((item) => `
+        <button type="button" class="mini-swatch" data-hex="${item.hex}" title="${item.hex}" style="background:${item.hex}"></button>
+      `).join('');
+      bgSwatches.querySelectorAll('.mini-swatch').forEach((btn) => {
+        btn.onclick = () => applyBgColorValue(btn.dataset.hex);
+      });
+    }
+
+    bgPicker.oninput = () => applyBgColorValue(bgPicker.value);
+    const handleBgHex = () => {
+      const norm = normalizeHexColor(bgHex.value);
+      if (norm) applyBgColorValue(norm);
+    };
+    bgHex.oninput = handleBgHex;
+    bgHex.onpaste = () => setTimeout(handleBgHex, 0);
+    bgModeSel.onchange = () => {
+      state.bgMode = bgModeSel.value;
+      updateEditorBgPreview();
+    };
+    bgTol.oninput = () => {
+      state.bgTolerance = parseInt(bgTol.value, 10) || 0;
+      if (bgTolVal) bgTolVal.textContent = `${state.bgTolerance}`;
+      updateEditorBgPreview();
+    };
+    document.getElementById('editorBgPickBtn').onclick = () => setBgPickingMode(!state.isSelectingBg);
+    document.getElementById('editorBgApplyBtn').onclick = applyEditorBgRemoval;
+    document.getElementById('editorBgRemoveBox').addEventListener('toggle', (e) => {
+      if (e.target.open) updateEditorBgPreview();
+    });
+
     renderPaletteSwatches();
     renderRecentColors();
     selectTool('pencil');
     updateHistoryButtons();
+    syncSelectionUi();
   }
 
   function open(tex, palette, callbacks) {
@@ -790,6 +1239,12 @@
     state.callbacks = callbacks || {};
     state.activeColor = state.palette.length ? state.palette[0].hex : '#ffffff';
     state.activeAlpha = 255;
+    state.showGrid = false;
+    state.selection = null;
+    state.isSelectingBg = false;
+    state.bgColor = state.palette.length ? state.palette[0].hex : '#ffffff';
+    state.bgMode = 'flood';
+    state.bgTolerance = 0;
     state.recentColors = state.palette.slice(0, 6).map((p) => p.hex);
     state.history = [];
     state.historyIndex = -1;

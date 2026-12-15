@@ -11,6 +11,10 @@ from image_ops import (
     compute_adjusted_image,
     compute_background_removed_image,
     compute_color_swap_image,
+    compute_reduced_palette_image,
+    compute_shape_variant_image,
+    compute_smoothed_tiling_image,
+    compute_subtle_variant_image,
     compute_transferred_image,
     decode_data_url_image,
     detect_border_bg_hex,
@@ -972,6 +976,308 @@ def batch_remove_bg():
         "success": len(errors) == 0,
         "processed": processed,
         "errors": errors,
+    })
+
+
+def _parse_reduce_palette_params(data: dict) -> tuple[str, int, int]:
+    mode = (data.get("mode") or "target_count").strip().lower()
+    if mode not in {"target_count", "merge_similar"}:
+        raise ValueError("Mode must be 'target_count' or 'merge_similar'")
+    try:
+        target_colors = max(2, min(64, int(data.get("target_colors", 8))))
+        merge_threshold = max(0, min(120, int(data.get("merge_threshold", 18))))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Reduction parameters must be integers") from exc
+    return mode, target_colors, merge_threshold
+
+
+@app.route("/api/preview-reduce-palette", methods=["POST"])
+def preview_reduce_palette():
+    """Return a base64 PNG preview and color counts for palette reduction/smoothing."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        mode, target_colors, merge_threshold = _parse_reduce_palette_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    result_img, before_colors, after_colors = compute_reduced_palette_image(
+        full_path,
+        mode=mode,
+        target_colors=target_colors,
+        merge_threshold=merge_threshold,
+    )
+    return jsonify({
+        "preview_data_url": image_to_data_url(result_img),
+        "before_colors": before_colors,
+        "after_colors": after_colors,
+    })
+
+
+@app.route("/api/reduce-palette", methods=["POST"])
+def reduce_palette():
+    """Reduce or merge texture palette colors and save as a copy or overwrite."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+    save_as_new = bool(data.get("save_as_new", True))
+    custom_name = (data.get("custom_name") or "").strip()
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        mode, target_colors, merge_threshold = _parse_reduce_palette_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    result_img, before_colors, after_colors = compute_reduced_palette_image(
+        full_path,
+        mode=mode,
+        target_colors=target_colors,
+        merge_threshold=merge_threshold,
+    )
+    try:
+        out_rel = save_edited_image(
+            full_path, result_img, save_as_new, custom_name, "reduced"
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({
+        "success": True,
+        "new_path": out_rel,
+        "before_colors": before_colors,
+        "after_colors": after_colors,
+    })
+
+
+def _parse_subtle_variant_params(data: dict) -> tuple[int, int, int, float, float]:
+    try:
+        seed = int(data.get("seed", 1))
+        shift_x = max(-16, min(16, int(data.get("shift_x", 0))))
+        shift_y = max(-16, min(16, int(data.get("shift_y", 0))))
+        micro_swap = max(0.0, min(1.0, float(data.get("micro_swap", 0.15))))
+        tone_jitter = max(0.0, min(0.25, float(data.get("tone_jitter", 0.04))))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid subtle variant parameters") from exc
+    return seed, shift_x, shift_y, micro_swap, tone_jitter
+
+
+@app.route("/api/preview-subtle-variant", methods=["POST"])
+def preview_subtle_variant():
+    """Return a base64 PNG preview of a subtle surface-texture variation."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        seed, shift_x, shift_y, micro_swap, tone_jitter = _parse_subtle_variant_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    result_img = compute_subtle_variant_image(
+        full_path,
+        seed=seed,
+        shift_x=shift_x,
+        shift_y=shift_y,
+        micro_swap=micro_swap,
+        tone_jitter=tone_jitter,
+    )
+    return jsonify({"preview_data_url": image_to_data_url(result_img)})
+
+
+@app.route("/api/subtle-variant", methods=["POST"])
+def subtle_variant():
+    """Generate a subtle surface-texture variation and save to disk."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+    save_as_new = bool(data.get("save_as_new", True))
+    custom_name = (data.get("custom_name") or "").strip()
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        seed, shift_x, shift_y, micro_swap, tone_jitter = _parse_subtle_variant_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    result_img = compute_subtle_variant_image(
+        full_path,
+        seed=seed,
+        shift_x=shift_x,
+        shift_y=shift_y,
+        micro_swap=micro_swap,
+        tone_jitter=tone_jitter,
+    )
+    try:
+        out_rel = save_edited_image(
+            full_path, result_img, save_as_new, custom_name, "var"
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({"success": True, "new_path": out_rel})
+
+
+def _parse_shape_variant_params(data: dict) -> tuple[int, float, bool, int]:
+    try:
+        seed = int(data.get("seed", 1))
+        intensity = max(0.0, min(1.0, float(data.get("intensity", 0.35))))
+        flip_h = bool(data.get("flip_h", False))
+        shift_y = max(-8, min(8, int(data.get("shift_y", 0))))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid shape variant parameters") from exc
+    return seed, intensity, flip_h, shift_y
+
+
+@app.route("/api/preview-shape-variant", methods=["POST"])
+def preview_shape_variant():
+    """Return a base64 PNG preview of a cut-out silhouette shape variation."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        seed, intensity, flip_h, shift_y = _parse_shape_variant_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    result_img = compute_shape_variant_image(
+        full_path,
+        seed=seed,
+        intensity=intensity,
+        flip_h=flip_h,
+        shift_y=shift_y,
+    )
+    return jsonify({"preview_data_url": image_to_data_url(result_img)})
+
+
+@app.route("/api/shape-variant", methods=["POST"])
+def shape_variant():
+    """Generate a cut-out silhouette shape variation and save to disk."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+    save_as_new = bool(data.get("save_as_new", True))
+    custom_name = (data.get("custom_name") or "").strip()
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        seed, intensity, flip_h, shift_y = _parse_shape_variant_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    result_img = compute_shape_variant_image(
+        full_path,
+        seed=seed,
+        intensity=intensity,
+        flip_h=flip_h,
+        shift_y=shift_y,
+    )
+    try:
+        out_rel = save_edited_image(
+            full_path, result_img, save_as_new, custom_name, "shape"
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({"success": True, "new_path": out_rel})
+
+
+def _parse_smooth_tiling_params(data: dict) -> tuple[int, float, str, int]:
+    mode = (data.get("mode") or "palette_locked").strip().lower()
+    if mode not in {"palette_locked", "dither_stitch"}:
+        raise ValueError("Mode must be 'palette_locked' or 'dither_stitch'")
+    try:
+        edge_width = max(1, min(8, int(data.get("edge_width", 2))))
+        strength = max(0.0, min(1.0, float(data.get("strength", 0.5))))
+        seed = int(data.get("seed", 1))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid tiling smoother parameters") from exc
+    return edge_width, strength, mode, seed
+
+
+@app.route("/api/preview-smooth-tiling", methods=["POST"])
+def preview_smooth_tiling():
+    """Return a base64 PNG preview with smoothed border and corner seams."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        edge_width, strength, mode, seed = _parse_smooth_tiling_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    result_img, before_colors, after_colors = compute_smoothed_tiling_image(
+        full_path,
+        edge_width=edge_width,
+        strength=strength,
+        mode=mode,
+        seed=seed,
+    )
+    return jsonify({
+        "preview_data_url": image_to_data_url(result_img),
+        "before_colors": before_colors,
+        "after_colors": after_colors,
+    })
+
+
+@app.route("/api/smooth-tiling", methods=["POST"])
+def smooth_tiling():
+    """Smooth opposing border/corner seams without adding off-palette colors and save."""
+    data = request.json or {}
+    rel_path = data.get("path", "")
+    save_as_new = bool(data.get("save_as_new", True))
+    custom_name = (data.get("custom_name") or "").strip()
+
+    try:
+        full_path = resolve_texture_path(rel_path)
+        edge_width, strength, mode, seed = _parse_smooth_tiling_params(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not full_path.is_file():
+        return jsonify({"error": "Texture not found"}), 404
+
+    result_img, before_colors, after_colors = compute_smoothed_tiling_image(
+        full_path,
+        edge_width=edge_width,
+        strength=strength,
+        mode=mode,
+        seed=seed,
+    )
+    try:
+        out_rel = save_edited_image(
+            full_path, result_img, save_as_new, custom_name, "tiled"
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({
+        "success": True,
+        "new_path": out_rel,
+        "before_colors": before_colors,
+        "after_colors": after_colors,
     })
 
 

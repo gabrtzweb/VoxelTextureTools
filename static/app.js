@@ -30,12 +30,17 @@ let swapDebounceTimer = null;
 let adjState = { hue: 0, saturation: 100, brightness: 100, contrast: 100 };
 let adjDebounceTimer = null;
 
-let bgRemoveColor = '#ffffff';
-let bgRemoveMode = 'flood';
-let bgRemoveTolerance = 0;
-let bgRemoveColorInitialized = false;
-let isPickingBgPixel = false;
-let bgDebounceTimer = null;
+let reduceState = { mode: 'target_count', targetColors: 8, mergeThreshold: 18 };
+let reduceDebounceTimer = null;
+
+let subtleVarState = { seed: 1, shiftX: 0, shiftY: 0, microSwap: 15, toneJitter: 4 };
+let subtleVarDebounceTimer = null;
+
+let shapeVarState = { seed: 1, intensity: 35, flipH: false, shiftY: 0 };
+let shapeVarDebounceTimer = null;
+
+let tilingSmoothState = { mode: 'palette_locked', edgeWidth: 2, strength: 50, seed: 1 };
+let tilingSmoothDebounceTimer = null;
 
 let batchBgAuto = true;
 let batchBgColor = '#ffffff';
@@ -44,7 +49,7 @@ let batchBgTolerance = 0;
 let batchBgSaveAsNew = true;
 let batchBgSuffix = '_nobg';
 
-const openInspectorSections = new Set(['preview', 'organize']);
+const openInspectorSections = new Set(['preview', 'organize', 'palette']);
 const openBatchSections = new Set(['batch-organize']);
 
 function ic(name, size = 14, className = '') {
@@ -256,6 +261,83 @@ function mountCompareImages(origSlotEl, previewSlotEl, origUrl, previewUrl, tex)
   }
 }
 
+function mountTilingCompareImages(origSlotEl, previewSlotEl, origUrl, previewUrl, tex) {
+  if (!origSlotEl || !previewSlotEl || !tex) return;
+  const frameW = Math.max(1, tex.width || 16);
+  const isAnim = tex.is_animated || tex.height > tex.width;
+  const frameH = isAnim
+    ? Math.max(1, Math.min(currentFramePx || tex.frame_size || frameW, tex.height || frameW))
+    : Math.max(1, tex.height || frameW);
+  const totalFrames = isAnim ? Math.max(1, Math.floor((tex.height || frameH) / frameH)) : 1;
+
+  const origCanvas = document.createElement('canvas');
+  origCanvas.width = frameW * 3;
+  origCanvas.height = frameH * 3;
+  origCanvas.className = 'checkerboard preview-img';
+
+  const prevCanvas = document.createElement('canvas');
+  prevCanvas.width = frameW * 3;
+  prevCanvas.height = frameH * 3;
+  prevCanvas.className = 'checkerboard preview-img';
+
+  origSlotEl.innerHTML = '';
+  origSlotEl.appendChild(origCanvas);
+  previewSlotEl.innerHTML = '';
+  previewSlotEl.appendChild(prevCanvas);
+
+  const origCtx = origCanvas.getContext('2d');
+  const prevCtx = prevCanvas.getContext('2d');
+  origCtx.imageSmoothingEnabled = false;
+  prevCtx.imageSmoothingEnabled = false;
+
+  const origImg = new Image();
+  const prevImg = new Image();
+  let frameIdx = 0;
+
+  const drawTiled = (ctx, img) => {
+    ctx.clearRect(0, 0, frameW * 3, frameH * 3);
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        ctx.drawImage(
+          img,
+          0,
+          frameIdx * frameH,
+          frameW,
+          frameH,
+          c * frameW,
+          r * frameH,
+          frameW,
+          frameH
+        );
+      }
+    }
+  };
+
+  const drawBoth = () => {
+    if (origImg.complete && origImg.naturalWidth > 0) drawTiled(origCtx, origImg);
+    if (prevImg.complete && prevImg.naturalWidth > 0) drawTiled(prevCtx, prevImg);
+  };
+
+  origImg.onload = drawBoth;
+  prevImg.onload = drawBoth;
+  origImg.src = origUrl;
+  prevImg.src = previewUrl;
+
+  if (totalFrames > 1) {
+    const intervalMs = Math.max(20, Math.round(1000 / Math.max(1, animFps)));
+    const timerId = setInterval(() => {
+      if (!origCanvas.isConnected || !prevCanvas.isConnected) {
+        clearInterval(timerId);
+        compareAnimTimers.delete(timerId);
+        return;
+      }
+      frameIdx = (frameIdx + 1) % totalFrames;
+      drawBoth();
+    }, intervalMs);
+    compareAnimTimers.add(timerId);
+  }
+}
+
 function escapeHtml(value) {
   return String(value)
     .replace(/&/g, '&amp;')
@@ -286,25 +368,28 @@ function resetEditToolsState() {
   swapSourceColor = null;
   swapTargetColor = '#ffffff';
   adjState = { hue: 0, saturation: 100, brightness: 100, contrast: 100 };
-  bgRemoveColor = '#ffffff';
-  bgRemoveMode = 'flood';
-  bgRemoveTolerance = 0;
-  bgRemoveColorInitialized = false;
-  isPickingBgPixel = false;
+  reduceState = { mode: 'target_count', targetColors: 8, mergeThreshold: 18 };
+  subtleVarState = { seed: 1, shiftX: 0, shiftY: 0, microSwap: 15, toneJitter: 4 };
+  shapeVarState = { seed: 1, intensity: 35, flipH: false, shiftY: 0 };
+  tilingSmoothState = { mode: 'palette_locked', edgeWidth: 2, strength: 50, seed: 1 };
   protectedTransferColors.clear();
   stopCompareAnimLoops();
-  if (swapDebounceTimer) {
-    clearTimeout(swapDebounceTimer);
-    swapDebounceTimer = null;
-  }
-  if (adjDebounceTimer) {
-    clearTimeout(adjDebounceTimer);
-    adjDebounceTimer = null;
-  }
-  if (bgDebounceTimer) {
-    clearTimeout(bgDebounceTimer);
-    bgDebounceTimer = null;
-  }
+  [
+    swapDebounceTimer,
+    adjDebounceTimer,
+    reduceDebounceTimer,
+    subtleVarDebounceTimer,
+    shapeVarDebounceTimer,
+    tilingSmoothDebounceTimer,
+  ].forEach((timerId) => {
+    if (timerId) clearTimeout(timerId);
+  });
+  swapDebounceTimer = null;
+  adjDebounceTimer = null;
+  reduceDebounceTimer = null;
+  subtleVarDebounceTimer = null;
+  shapeVarDebounceTimer = null;
+  tilingSmoothDebounceTimer = null;
 }
 
 function loadSavedState() {
@@ -1853,17 +1938,10 @@ async function renderInspector() {
   const defaultCopyName = buildDefaultCopyName(tex, donorTexture);
   const defaultSwapName = buildDefaultSuffixName(tex, 'swap');
   const defaultAdjName = buildDefaultSuffixName(tex, 'adj');
-  const defaultNoBgName = buildDefaultSuffixName(tex, 'nobg');
-
-  if (!bgRemoveColorInitialized) {
-    bgRemoveColor = palette.length ? palette[0].hex : '#ffffff';
-    bgRemoveColorInitialized = true;
-  }
-
-  const bgSwatchesHtml = palette.slice(0, 12).map((swatch) => {
-    const safeHex = escapeHtml(swatch.hex);
-    return `<button type="button" class="mini-swatch bg-quick-swatch" data-hex="${safeHex}" title="Set background color ${safeHex}" style="background:${safeHex}"></button>`;
-  }).join('');
+  const defaultReduceName = buildDefaultSuffixName(tex, 'reduced');
+  const defaultSubtleVarName = buildDefaultSuffixName(tex, 'var');
+  const defaultShapeVarName = buildDefaultSuffixName(tex, 'shape');
+  const defaultTiledName = buildDefaultSuffixName(tex, 'tiled');
 
   const isCurrentDonor = Boolean(donorTexture && donorTexture.path === tex.path);
 
@@ -2035,40 +2113,140 @@ async function renderInspector() {
     </div>
   `;
 
-  const removeBgHtml = `
-    <div class="color-picker-row">
-      <input type="color" id="bgRemoveColor" value="${escapeHtml(bgRemoveColor)}">
-      <input type="text" id="bgRemoveHex" value="${escapeHtml(bgRemoveColor)}" maxlength="7" style="width:92px;">
-      <button type="button" class="secondary btn-icon ${isPickingBgPixel ? 'active-mode' : ''}" id="bgPickFromPreviewBtn" style="flex:1;">
-        ${ic('pipette', 14)}<span>${isPickingBgPixel ? 'Click Preview...' : 'Pick from Preview'}</span>
-      </button>
-    </div>
-
-    ${bgSwatchesHtml ? `<div class="mini-palette">${bgSwatchesHtml}</div>` : ''}
-
+  const reducePaletteHtml = `
+    <div class="helper-note">Simplify noisy textures to fewer colors or merge similar shades while preserving alpha.</div>
     <div class="form-group" style="margin-bottom:0;">
-      <label for="bgRemoveMode">Removal mode</label>
-      <select id="bgRemoveMode" style="width:100%">
-        <option value="flood" ${bgRemoveMode === 'flood' ? 'selected' : ''}>Flood fill from edges (keep interior details)</option>
-        <option value="global" ${bgRemoveMode === 'global' ? 'selected' : ''}>Global color match (all matching pixels)</option>
+      <label for="reduceModeSelect">Reduction mode</label>
+      <select id="reduceModeSelect" style="width:100%;">
+        <option value="target_count" ${reduceState.mode === 'target_count' ? 'selected' : ''}>Target Color Count</option>
+        <option value="merge_similar" ${reduceState.mode === 'merge_similar' ? 'selected' : ''}>Merge Similar Colors</option>
       </select>
     </div>
-
-    <div class="slider-row">
-      <label for="bgRemoveTolerance">Tolerance</label>
-      <input type="range" id="bgRemoveTolerance" min="0" max="100" step="1" value="${bgRemoveTolerance}">
-      <span class="slider-value" id="bgRemoveTolVal">${bgRemoveTolerance}</span>
+    <div class="slider-row" id="reduceTargetRow" style="display:${reduceState.mode === 'target_count' ? 'grid' : 'none'};">
+      <label for="reduceTargetColors">Max Colors</label>
+      <input type="range" id="reduceTargetColors" min="2" max="32" step="1" value="${reduceState.targetColors}">
+      <span class="slider-value" id="reduceTargetVal">${reduceState.targetColors}</span>
     </div>
-
-    <div id="bgRemoveCompareContainer"></div>
-
+    <div class="slider-row" id="reduceThresholdRow" style="display:${reduceState.mode === 'merge_similar' ? 'grid' : 'none'};">
+      <label for="reduceMergeThreshold">Merge Tol.</label>
+      <input type="range" id="reduceMergeThreshold" min="2" max="80" step="1" value="${reduceState.mergeThreshold}">
+      <span class="slider-value" id="reduceThresholdVal">${reduceState.mergeThreshold}</span>
+    </div>
+    <div class="helper-note" id="reduceCountSummary" style="color:#d4d4d8;"></div>
+    <div id="reduceCompareContainer"></div>
     <div class="form-group" style="margin-bottom:0;">
-      <label for="bgRemoveCopyNameInput">Copy file name</label>
-      <input type="text" id="bgRemoveCopyNameInput" value="${escapeHtml(defaultNoBgName)}">
+      <label for="reduceCopyNameInput">Copy file name</label>
+      <input type="text" id="reduceCopyNameInput" value="${escapeHtml(defaultReduceName)}">
     </div>
     <div class="inline-row">
-      <button type="button" class="btn-icon" id="bgRemoveCopyBtn" style="flex:1">${ic('copy', 14)}<span>Create Copy</span></button>
-      <button type="button" class="secondary btn-icon" id="bgRemoveOverwriteBtn">${ic('save', 14)}<span>Overwrite</span></button>
+      <button type="button" class="btn-icon" id="reduceCopyBtn" style="flex:1">${ic('copy', 14)}<span>Create Copy</span></button>
+      <button type="button" class="secondary btn-icon" id="reduceOverwriteBtn">${ic('save', 14)}<span>Overwrite</span></button>
+    </div>
+  `;
+
+  const subtleVariantHtml = `
+    <div class="helper-note">For full surface blocks (soil, rock, grass). Adds subtle wrapped shifts, grain swaps, and tone micro-jitter.</div>
+    <div class="inline-row">
+      <label for="subtleSeedInput" style="font-size:12px; color:var(--muted);">Seed:</label>
+      <input type="number" id="subtleSeedInput" value="${subtleVarState.seed}" min="1" max="99999" style="width:88px;">
+      <button type="button" class="secondary btn-icon" id="subtleRandomSeedBtn" style="flex:1">${ic('shuffle', 14)}<span>Randomize Seed</span></button>
+    </div>
+    <div class="slider-row">
+      <label for="subtleShiftX">Wrap X</label>
+      <input type="range" id="subtleShiftX" min="-8" max="8" step="1" value="${subtleVarState.shiftX}">
+      <span class="slider-value" id="subtleShiftXVal">${subtleVarState.shiftX}px</span>
+    </div>
+    <div class="slider-row">
+      <label for="subtleShiftY">Wrap Y</label>
+      <input type="range" id="subtleShiftY" min="-8" max="8" step="1" value="${subtleVarState.shiftY}">
+      <span class="slider-value" id="subtleShiftYVal">${subtleVarState.shiftY}px</span>
+    </div>
+    <div class="slider-row">
+      <label for="subtleMicroSwap">Micro Grain</label>
+      <input type="range" id="subtleMicroSwap" min="0" max="60" step="1" value="${subtleVarState.microSwap}">
+      <span class="slider-value" id="subtleMicroSwapVal">${subtleVarState.microSwap}%</span>
+    </div>
+    <div class="slider-row">
+      <label for="subtleToneJitter">Tone Jitter</label>
+      <input type="range" id="subtleToneJitter" min="0" max="15" step="1" value="${subtleVarState.toneJitter}">
+      <span class="slider-value" id="subtleToneJitterVal">${subtleVarState.toneJitter}%</span>
+    </div>
+    <div id="subtleCompareContainer"></div>
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="subtleCopyNameInput">Copy file name</label>
+      <input type="text" id="subtleCopyNameInput" value="${escapeHtml(defaultSubtleVarName)}">
+    </div>
+    <div class="inline-row">
+      <button type="button" class="btn-icon" id="subtleCopyBtn" style="flex:1">${ic('copy', 14)}<span>Create Copy</span></button>
+      <button type="button" class="secondary btn-icon" id="subtleOverwriteBtn">${ic('save', 14)}<span>Overwrite</span></button>
+    </div>
+  `;
+
+  const shapeVariantHtml = `
+    <div class="helper-note">For cut-out textures with transparent borders (ferns, crystals, ores, flowers). Varies opaque/transparent silhouettes.</div>
+    <div class="inline-row">
+      <label for="shapeSeedInput" style="font-size:12px; color:var(--muted);">Seed:</label>
+      <input type="number" id="shapeSeedInput" value="${shapeVarState.seed}" min="1" max="99999" style="width:88px;">
+      <button type="button" class="secondary btn-icon" id="shapeRandomSeedBtn" style="flex:1">${ic('shuffle', 14)}<span>Randomize Seed</span></button>
+    </div>
+    <div class="slider-row">
+      <label for="shapeIntensity">Edge Vary</label>
+      <input type="range" id="shapeIntensity" min="0" max="100" step="5" value="${shapeVarState.intensity}">
+      <span class="slider-value" id="shapeIntensityVal">${shapeVarState.intensity}%</span>
+    </div>
+    <div class="slider-row">
+      <label for="shapeShiftY">Y Nudge</label>
+      <input type="range" id="shapeShiftY" min="-4" max="4" step="1" value="${shapeVarState.shiftY}">
+      <span class="slider-value" id="shapeShiftYVal">${shapeVarState.shiftY}px</span>
+    </div>
+    <label class="inline-row" style="font-size:12px; color:#d4d4d8; cursor:pointer;">
+      <input type="checkbox" id="shapeFlipH" ${shapeVarState.flipH ? 'checked' : ''} style="accent-color:var(--accent);">
+      <span>Flip Horizontally</span>
+    </label>
+    <div id="shapeCompareContainer"></div>
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="shapeCopyNameInput">Copy file name</label>
+      <input type="text" id="shapeCopyNameInput" value="${escapeHtml(defaultShapeVarName)}">
+    </div>
+    <div class="inline-row">
+      <button type="button" class="btn-icon" id="shapeCopyBtn" style="flex:1">${ic('copy', 14)}<span>Create Copy</span></button>
+      <button type="button" class="secondary btn-icon" id="shapeOverwriteBtn">${ic('save', 14)}<span>Overwrite</span></button>
+    </div>
+  `;
+
+  const tilingSmootherHtml = `
+    <div class="helper-note">Smooth opposing border and corner seams strictly within your existing palette (zero new colors).</div>
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="tileSmoothMode">Smoothing mode</label>
+      <select id="tileSmoothMode" style="width:100%;">
+        <option value="palette_locked" ${tilingSmoothState.mode === 'palette_locked' ? 'selected' : ''}>Palette-Locked Harmonize (Zero New Colors)</option>
+        <option value="dither_stitch" ${tilingSmoothState.mode === 'dither_stitch' ? 'selected' : ''}>Pixel-Art Dither Stitch (Zero New Colors)</option>
+      </select>
+    </div>
+    <div class="inline-row" id="tileSmoothSeedRow" style="display:${tilingSmoothState.mode === 'dither_stitch' ? 'flex' : 'none'};">
+      <label for="tileSmoothSeed" style="font-size:12px; color:var(--muted);">Seed:</label>
+      <input type="number" id="tileSmoothSeed" value="${tilingSmoothState.seed}" min="1" max="99999" style="width:88px;">
+      <button type="button" class="secondary btn-icon" id="tileSmoothRandomSeedBtn" style="flex:1">${ic('shuffle', 14)}<span>Randomize</span></button>
+    </div>
+    <div class="slider-row">
+      <label for="tileSmoothWidth">Edge Width</label>
+      <input type="range" id="tileSmoothWidth" min="1" max="6" step="1" value="${tilingSmoothState.edgeWidth}">
+      <span class="slider-value" id="tileSmoothWidthVal">${tilingSmoothState.edgeWidth}px</span>
+    </div>
+    <div class="slider-row">
+      <label for="tileSmoothStrength">Strength</label>
+      <input type="range" id="tileSmoothStrength" min="0" max="100" step="5" value="${tilingSmoothState.strength}">
+      <span class="slider-value" id="tileSmoothStrengthVal">${tilingSmoothState.strength}%</span>
+    </div>
+    <div class="helper-note" id="tileSmoothSummary" style="color:#d4d4d8;"></div>
+    <div id="tileSmoothCompareContainer"></div>
+    <div class="form-group" style="margin-bottom:0;">
+      <label for="tileSmoothCopyNameInput">Copy file name</label>
+      <input type="text" id="tileSmoothCopyNameInput" value="${escapeHtml(defaultTiledName)}">
+    </div>
+    <div class="inline-row">
+      <button type="button" class="btn-icon" id="tileSmoothCopyBtn" style="flex:1">${ic('copy', 14)}<span>Create Copy</span></button>
+      <button type="button" class="secondary btn-icon" id="tileSmoothOverwriteBtn">${ic('save', 14)}<span>Overwrite</span></button>
     </div>
   `;
 
@@ -2080,11 +2258,8 @@ async function renderInspector() {
 
   panel.innerHTML = `
     <div class="inspector-top">
-      <div style="font-size:13px; font-weight:700; color:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;" title="${escapeHtml(tex.path)}">
-        ${escapeHtml(tex.name)}
-      </div>
-      <div class="inline-row">
-        <button type="button" class="btn-icon" id="editPixelsBtn" title="Open built-in Pixel Art Editor">
+      <div class="inspector-actions">
+        <button type="button" class="btn-icon" id="editPixelsBtn" style="flex:1;" title="Open built-in Pixel Art Editor">
           ${ic('pencil', 14)}<span>Edit Pixels</span>
         </button>
         <button type="button" class="secondary btn-icon ${isCurrentDonor ? 'active-mode' : ''}" id="useAsDonorBtn" title="Set this texture as the active color transfer donor">
@@ -2094,14 +2269,18 @@ async function renderInspector() {
           ${ic('x', 14)}<span>Deselect</span>
         </button>
       </div>
+      <div class="inspector-filename" title="${escapeHtml(tex.path)}">${escapeHtml(tex.name)}</div>
     </div>
 
     ${renderAccordion('preview', 'Preview & Tiling (3x3)', 'eye', previewHtml, openInspectorSections.has('preview'), '', `${tex.width}x${tex.height}`)}
     ${renderAccordion('organize', 'Organize Files', 'folder-open', organizeHtml, openInspectorSections.has('organize'))}
     ${renderAccordion('palette', 'Detected Palette & Color Swap', 'palette', paletteSectionHtml, openInspectorSections.has('palette'), '', `${palette.length}`)}
     ${renderAccordion('adjust', 'Color Adjustments', 'sliders-horizontal', colorAdjHtml, openInspectorSections.has('adjust'))}
+    ${renderAccordion('reduce', 'Palette Reduction & Smoothing', 'minimize-2', reducePaletteHtml, openInspectorSections.has('reduce'), '', `${palette.length}`)}
     ${renderAccordion('transfer', 'Transfer Colors (Gradient Map)', 'arrow-left-right', transferHtml, openInspectorSections.has('transfer'))}
-    ${renderAccordion('remove-bg', 'Remove Background', 'eraser', removeBgHtml, openInspectorSections.has('remove-bg'))}
+    ${renderAccordion('subtle-variant', 'Subtle Variant Generator', 'shuffle', subtleVariantHtml, openInspectorSections.has('subtle-variant'))}
+    ${renderAccordion('shape-variant', 'Shape Variant Generator', 'sparkles', shapeVariantHtml, openInspectorSections.has('shape-variant'))}
+    ${renderAccordion('smooth-tiling', 'Tiling Edge Smoother', 'grid-3x3', tilingSmootherHtml, openInspectorSections.has('smooth-tiling'))}
     ${renderAccordion('delete', 'Delete Texture', 'trash-2', deleteHtml, openInspectorSections.has('delete'), 'danger-accordion')}
   `;
   bindAccordionState(panel, openInspectorSections);
@@ -2192,8 +2371,11 @@ async function renderInspector() {
   // Bind color adjustment sliders
   bindAdjustmentControls();
 
-  // Bind background color remover controls
-  bindBgRemoverControls();
+  // Bind palette reduction, variant generators, and tiling smoother controls
+  bindReducePaletteControls(panel);
+  bindSubtleVariantControls(panel);
+  bindShapeVariantControls(panel);
+  bindTilingSmootherControls(panel);
 
   const sourceImg = document.getElementById('baseSourceImg');
   if (showAnimSection) {
@@ -2500,201 +2682,12 @@ async function applyColorAdjustment(saveAsNew) {
   if (updated) selectTexture(updated);
 }
 
-function samplePixelHexFromEl(previewEl, event) {
-  if (!previewEl) return null;
-  if (previewEl.tagName && previewEl.tagName.toLowerCase() === 'canvas') {
-    const rect = previewEl.getBoundingClientRect();
-    const px = Math.floor(((event.clientX - rect.left) / rect.width) * previewEl.width);
-    const py = Math.floor(((event.clientY - rect.top) / rect.height) * previewEl.height);
-    const cx = Math.max(0, Math.min(previewEl.width - 1, px));
-    const cy = Math.max(0, Math.min(previewEl.height - 1, py));
-    const pixel = previewEl.getContext('2d').getImageData(cx, cy, 1, 1).data;
-    if (pixel[3] === 0) return null;
-    const toHex = (v) => v.toString(16).padStart(2, '0');
-    return `#${toHex(pixel[0])}${toHex(pixel[1])}${toHex(pixel[2])}`;
-  }
-
-  if (!previewEl.naturalWidth || !previewEl.naturalHeight) return null;
-  const rect = previewEl.getBoundingClientRect();
-  const px = Math.floor(((event.clientX - rect.left) / rect.width) * previewEl.naturalWidth);
-  const py = Math.floor(((event.clientY - rect.top) / rect.height) * previewEl.naturalHeight);
-  const cx = Math.max(0, Math.min(previewEl.naturalWidth - 1, px));
-  const cy = Math.max(0, Math.min(previewEl.naturalHeight - 1, py));
-
-  const off = document.createElement('canvas');
-  off.width = previewEl.naturalWidth;
-  off.height = previewEl.naturalHeight;
-  const ctx = off.getContext('2d');
-  ctx.drawImage(previewEl, 0, 0);
-  const pixel = ctx.getImageData(cx, cy, 1, 1).data;
-  if (pixel[3] === 0) return null;
-  const toHex = (v) => v.toString(16).padStart(2, '0');
-  return `#${toHex(pixel[0])}${toHex(pixel[1])}${toHex(pixel[2])}`;
-}
-
-function setPickingBgPixel(active) {
-  isPickingBgPixel = active;
-  if (active) {
-    openInspectorSections.add('preview');
-    const previewDetails = document.querySelector('details.accordion-section[data-section="preview"]');
-    if (previewDetails) previewDetails.open = true;
-  }
-  const btn = document.getElementById('bgPickFromPreviewBtn');
-  const previewTarget = document.getElementById('previewSingleCanvas') || document.getElementById('baseSourceImg');
-  if (btn) {
-    btn.classList.toggle('active-mode', active);
-    btn.innerHTML = `${ic('pipette', 14)}<span>${active ? 'Click Preview...' : 'Pick from Preview'}</span>`;
-  }
-  if (previewTarget) {
-    previewTarget.classList.toggle('preview-pick-active', active);
-  }
-}
-
-function bindBgRemoverControls() {
-  const picker = document.getElementById('bgRemoveColor');
-  const hexInput = document.getElementById('bgRemoveHex');
-  const modeSelect = document.getElementById('bgRemoveMode');
-  const tolSlider = document.getElementById('bgRemoveTolerance');
-  const tolVal = document.getElementById('bgRemoveTolVal');
-  const pickBtn = document.getElementById('bgPickFromPreviewBtn');
-  const previewTarget = document.getElementById('previewSingleCanvas') || document.getElementById('baseSourceImg');
-  if (!picker || !hexInput || !modeSelect || !tolSlider) return;
-
-  const scheduleBgPreview = () => {
-    if (bgDebounceTimer) clearTimeout(bgDebounceTimer);
-    bgDebounceTimer = setTimeout(updateBgRemovePreview, 120);
-  };
-
-  const applyBgHex = (hex) => {
-    bgRemoveColor = hex.toLowerCase();
-    picker.value = bgRemoveColor;
-    hexInput.value = bgRemoveColor;
-    scheduleBgPreview();
-  };
-
-  picker.oninput = () => applyBgHex(picker.value);
-  const handleBgHex = () => {
-    const norm = normalizeHexColor(hexInput.value);
-    if (norm) applyBgHex(norm);
-  };
-  hexInput.oninput = handleBgHex;
-  hexInput.onpaste = () => setTimeout(handleBgHex, 0);
-  modeSelect.onchange = () => {
-    bgRemoveMode = modeSelect.value;
-    scheduleBgPreview();
-  };
-  tolSlider.oninput = () => {
-    bgRemoveTolerance = parseInt(tolSlider.value, 10) || 0;
-    if (tolVal) tolVal.textContent = `${bgRemoveTolerance}`;
-    scheduleBgPreview();
-  };
-
-  document.querySelectorAll('.bg-quick-swatch').forEach((btn) => {
-    btn.onclick = () => {
-      if (btn.dataset.hex) applyBgHex(btn.dataset.hex);
-    };
-  });
-
-  if (pickBtn) {
-    pickBtn.onclick = () => setPickingBgPixel(!isPickingBgPixel);
-  }
-  if (previewTarget) {
-    previewTarget.onclick = (event) => {
-      if (!isPickingBgPixel) return;
-      const sampled = samplePixelHexFromEl(previewTarget, event);
-      setPickingBgPixel(false);
-      if (!sampled) {
-        alert('Clicked pixel is already transparent.');
-        return;
-      }
-      applyBgHex(sampled);
-    };
-  }
-
-  document.getElementById('bgRemoveCopyBtn').onclick = () => applyBgRemoval(true);
-  document.getElementById('bgRemoveOverwriteBtn').onclick = () => applyBgRemoval(false);
-
-  setPickingBgPixel(isPickingBgPixel);
-  updateBgRemovePreview();
-}
-
-async function updateBgRemovePreview() {
-  const container = document.getElementById('bgRemoveCompareContainer');
-  if (!container || !selectedTexture) return;
-  if (!/^#[0-9a-fA-F]{6}$/.test(bgRemoveColor)) return;
-
-  const activePath = selectedTexture.path;
-  const origUrl = getTextureUrl(activePath);
-
-  container.innerHTML = `
-    <div class="compare-box" style="margin-top:0;">
-      <div class="compare-col">
-        <span>Original</span>
-        <div id="bgRemoveOrigSlot"></div>
-      </div>
-      <div class="compare-col">
-        <span id="bgRemovePreviewLabel">Transparent</span>
-        <div id="bgRemovePreviewSlot" style="color:var(--muted); padding: 40px 0;">Loading...</div>
-      </div>
-    </div>
-  `;
-
-  const res = await fetch('/api/preview-remove-bg', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      path: activePath,
-      bg_color: bgRemoveColor,
-      mode: bgRemoveMode,
-      tolerance: bgRemoveTolerance,
-    }),
-  });
-  const data = await res.json();
-
-  if (!selectedTexture || selectedTexture.path !== activePath) return;
-  const origSlot = document.getElementById('bgRemoveOrigSlot');
-  const slot = document.getElementById('bgRemovePreviewSlot');
-  if (!origSlot || !slot) return;
-
-  if (data.error) {
-    slot.textContent = data.error;
-    return;
-  }
-
-  const label = document.getElementById('bgRemovePreviewLabel');
-  if (label && typeof data.removed_pixels === 'number') {
-    label.textContent = `Preview (-${data.removed_pixels} px)`;
-  }
-  slot.style.padding = '0';
-  mountCompareImages(origSlot, slot, origUrl, data.preview_data_url, selectedTexture);
-}
-
-async function applyBgRemoval(saveAsNew) {
+async function applyInspectorToolEdit(endpoint, payload, saveAsNew) {
   if (!selectedTexture) return;
-  const hex = normalizeHexColor(document.getElementById('bgRemoveHex').value);
-  if (!hex) {
-    alert('Enter a valid hex color such as #ffffff.');
-    return;
-  }
-
-  if (!saveAsNew && !confirm(`Overwrite "${selectedTexture.path}" with background removed? This cannot be undone.`)) {
-    return;
-  }
-
-  const copyInput = document.getElementById('bgRemoveCopyNameInput');
-  const customName = saveAsNew && copyInput ? copyInput.value : '';
-
-  const res = await fetch('/api/remove-bg', {
+  const res = await fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      path: selectedTexture.path,
-      bg_color: hex,
-      mode: bgRemoveMode,
-      tolerance: bgRemoveTolerance,
-      save_as_new: saveAsNew,
-      custom_name: customName,
-    }),
+    body: JSON.stringify(payload),
   });
   const data = await res.json();
   if (data.error) {
@@ -2709,6 +2702,421 @@ async function applyBgRemoval(saveAsNew) {
   await loadTextures();
   const updated = allTextures.find((t) => t.path === data.new_path);
   if (updated) selectTexture(updated);
+}
+
+function bindLazyPreviewOnToggle(panel, sectionId, callback) {
+  const detailsEl = panel.querySelector(`details[data-section="${sectionId}"]`);
+  if (!detailsEl) return;
+  if (detailsEl.open) callback();
+  detailsEl.addEventListener('toggle', () => {
+    if (detailsEl.open) callback();
+  });
+}
+
+function bindReducePaletteControls(panel) {
+  const modeEl = document.getElementById('reduceModeSelect');
+  const targetEl = document.getElementById('reduceTargetColors');
+  const threshEl = document.getElementById('reduceMergeThreshold');
+  if (!modeEl || !targetEl || !threshEl) return;
+
+  const schedulePreview = () => {
+    if (reduceDebounceTimer) clearTimeout(reduceDebounceTimer);
+    reduceDebounceTimer = setTimeout(updateReducePalettePreview, 120);
+  };
+
+  modeEl.onchange = () => {
+    reduceState.mode = modeEl.value;
+    document.getElementById('reduceTargetRow').style.display = reduceState.mode === 'target_count' ? 'grid' : 'none';
+    document.getElementById('reduceThresholdRow').style.display = reduceState.mode === 'merge_similar' ? 'grid' : 'none';
+    schedulePreview();
+  };
+
+  targetEl.oninput = () => {
+    reduceState.targetColors = parseInt(targetEl.value, 10) || 8;
+    document.getElementById('reduceTargetVal').textContent = `${reduceState.targetColors}`;
+    schedulePreview();
+  };
+
+  threshEl.oninput = () => {
+    reduceState.mergeThreshold = parseInt(threshEl.value, 10) || 18;
+    document.getElementById('reduceThresholdVal').textContent = `${reduceState.mergeThreshold}`;
+    schedulePreview();
+  };
+
+  const applyAction = (saveAsNew) => {
+    const copyInput = document.getElementById('reduceCopyNameInput');
+    return applyInspectorToolEdit('/api/reduce-palette', {
+      path: selectedTexture.path,
+      mode: reduceState.mode,
+      target_colors: reduceState.targetColors,
+      merge_threshold: reduceState.mergeThreshold,
+      save_as_new: saveAsNew,
+      custom_name: saveAsNew && copyInput ? copyInput.value : '',
+    }, saveAsNew);
+  };
+
+  document.getElementById('reduceCopyBtn').onclick = () => applyAction(true);
+  document.getElementById('reduceOverwriteBtn').onclick = () => applyAction(false);
+  bindLazyPreviewOnToggle(panel, 'reduce', updateReducePalettePreview);
+}
+
+async function updateReducePalettePreview() {
+  const container = document.getElementById('reduceCompareContainer');
+  if (!container || !selectedTexture) return;
+  const activePath = selectedTexture.path;
+  const origUrl = getTextureUrl(activePath);
+
+  container.innerHTML = `
+    <div class="compare-box" style="margin-top:0;">
+      <div class="compare-col">
+        <span>Original</span>
+        <div id="reduceOrigSlot"></div>
+      </div>
+      <div class="compare-col">
+        <span>Reduced</span>
+        <div id="reducePreviewSlot" style="color:var(--muted); padding: 40px 0;">Loading...</div>
+      </div>
+    </div>
+  `;
+
+  const res = await fetch('/api/preview-reduce-palette', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: activePath,
+      mode: reduceState.mode,
+      target_colors: reduceState.targetColors,
+      merge_threshold: reduceState.mergeThreshold,
+    }),
+  });
+  const data = await res.json();
+  if (!selectedTexture || selectedTexture.path !== activePath) return;
+
+  const origSlot = document.getElementById('reduceOrigSlot');
+  const slot = document.getElementById('reducePreviewSlot');
+  const summaryEl = document.getElementById('reduceCountSummary');
+  if (!origSlot || !slot) return;
+
+  if (data.error) {
+    slot.textContent = data.error;
+    return;
+  }
+
+  if (summaryEl && data.before_colors !== undefined) {
+    summaryEl.textContent = `Visible colors: ${data.before_colors} -> ${data.after_colors}`;
+  }
+  slot.style.padding = '0';
+  mountCompareImages(origSlot, slot, origUrl, data.preview_data_url, selectedTexture);
+}
+
+function bindSubtleVariantControls(panel) {
+  const seedEl = document.getElementById('subtleSeedInput');
+  const shiftXEl = document.getElementById('subtleShiftX');
+  const shiftYEl = document.getElementById('subtleShiftY');
+  const grainEl = document.getElementById('subtleMicroSwap');
+  const jitterEl = document.getElementById('subtleToneJitter');
+  if (!seedEl || !shiftXEl || !shiftYEl || !grainEl || !jitterEl) return;
+
+  const schedulePreview = () => {
+    if (subtleVarDebounceTimer) clearTimeout(subtleVarDebounceTimer);
+    subtleVarDebounceTimer = setTimeout(updateSubtleVariantPreview, 120);
+  };
+
+  const syncInputs = () => {
+    subtleVarState = {
+      seed: parseInt(seedEl.value, 10) || 1,
+      shiftX: parseInt(shiftXEl.value, 10) || 0,
+      shiftY: parseInt(shiftYEl.value, 10) || 0,
+      microSwap: parseInt(grainEl.value, 10) || 0,
+      toneJitter: parseInt(jitterEl.value, 10) || 0,
+    };
+    document.getElementById('subtleShiftXVal').textContent = `${subtleVarState.shiftX}px`;
+    document.getElementById('subtleShiftYVal').textContent = `${subtleVarState.shiftY}px`;
+    document.getElementById('subtleMicroSwapVal').textContent = `${subtleVarState.microSwap}%`;
+    document.getElementById('subtleToneJitterVal').textContent = `${subtleVarState.toneJitter}%`;
+    schedulePreview();
+  };
+
+  [seedEl, shiftXEl, shiftYEl, grainEl, jitterEl].forEach((el) => {
+    el.oninput = syncInputs;
+  });
+
+  document.getElementById('subtleRandomSeedBtn').onclick = () => {
+    subtleVarState.seed = Math.floor(Math.random() * 9999) + 1;
+    seedEl.value = `${subtleVarState.seed}`;
+    updateSubtleVariantPreview();
+  };
+
+  const applyAction = (saveAsNew) => {
+    const copyInput = document.getElementById('subtleCopyNameInput');
+    return applyInspectorToolEdit('/api/subtle-variant', {
+      path: selectedTexture.path,
+      seed: subtleVarState.seed,
+      shift_x: subtleVarState.shiftX,
+      shift_y: subtleVarState.shiftY,
+      micro_swap: subtleVarState.microSwap / 100,
+      tone_jitter: subtleVarState.toneJitter / 100,
+      save_as_new: saveAsNew,
+      custom_name: saveAsNew && copyInput ? copyInput.value : '',
+    }, saveAsNew);
+  };
+
+  document.getElementById('subtleCopyBtn').onclick = () => applyAction(true);
+  document.getElementById('subtleOverwriteBtn').onclick = () => applyAction(false);
+  bindLazyPreviewOnToggle(panel, 'subtle-variant', updateSubtleVariantPreview);
+}
+
+async function updateSubtleVariantPreview() {
+  const container = document.getElementById('subtleCompareContainer');
+  if (!container || !selectedTexture) return;
+  const activePath = selectedTexture.path;
+  const origUrl = getTextureUrl(activePath);
+
+  container.innerHTML = `
+    <div class="compare-box" style="margin-top:0;">
+      <div class="compare-col">
+        <span>Original</span>
+        <div id="subtleOrigSlot"></div>
+      </div>
+      <div class="compare-col">
+        <span>Variant #${subtleVarState.seed}</span>
+        <div id="subtlePreviewSlot" style="color:var(--muted); padding: 40px 0;">Loading...</div>
+      </div>
+    </div>
+  `;
+
+  const res = await fetch('/api/preview-subtle-variant', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: activePath,
+      seed: subtleVarState.seed,
+      shift_x: subtleVarState.shiftX,
+      shift_y: subtleVarState.shiftY,
+      micro_swap: subtleVarState.microSwap / 100,
+      tone_jitter: subtleVarState.toneJitter / 100,
+    }),
+  });
+  const data = await res.json();
+  if (!selectedTexture || selectedTexture.path !== activePath) return;
+
+  const origSlot = document.getElementById('subtleOrigSlot');
+  const slot = document.getElementById('subtlePreviewSlot');
+  if (!origSlot || !slot) return;
+
+  if (data.error) {
+    slot.textContent = data.error;
+    return;
+  }
+
+  slot.style.padding = '0';
+  mountCompareImages(origSlot, slot, origUrl, data.preview_data_url, selectedTexture);
+}
+
+function bindShapeVariantControls(panel) {
+  const seedEl = document.getElementById('shapeSeedInput');
+  const intensityEl = document.getElementById('shapeIntensity');
+  const shiftYEl = document.getElementById('shapeShiftY');
+  const flipHEl = document.getElementById('shapeFlipH');
+  if (!seedEl || !intensityEl || !shiftYEl || !flipHEl) return;
+
+  const schedulePreview = () => {
+    if (shapeVarDebounceTimer) clearTimeout(shapeVarDebounceTimer);
+    shapeVarDebounceTimer = setTimeout(updateShapeVariantPreview, 120);
+  };
+
+  const syncInputs = () => {
+    shapeVarState = {
+      seed: parseInt(seedEl.value, 10) || 1,
+      intensity: parseInt(intensityEl.value, 10) || 0,
+      shiftY: parseInt(shiftYEl.value, 10) || 0,
+      flipH: Boolean(flipHEl.checked),
+    };
+    document.getElementById('shapeIntensityVal').textContent = `${shapeVarState.intensity}%`;
+    document.getElementById('shapeShiftYVal').textContent = `${shapeVarState.shiftY}px`;
+    schedulePreview();
+  };
+
+  [seedEl, intensityEl, shiftYEl].forEach((el) => {
+    el.oninput = syncInputs;
+  });
+  flipHEl.onchange = syncInputs;
+
+  document.getElementById('shapeRandomSeedBtn').onclick = () => {
+    shapeVarState.seed = Math.floor(Math.random() * 9999) + 1;
+    seedEl.value = `${shapeVarState.seed}`;
+    updateShapeVariantPreview();
+  };
+
+  const applyAction = (saveAsNew) => {
+    const copyInput = document.getElementById('shapeCopyNameInput');
+    return applyInspectorToolEdit('/api/shape-variant', {
+      path: selectedTexture.path,
+      seed: shapeVarState.seed,
+      intensity: shapeVarState.intensity / 100,
+      flip_h: shapeVarState.flipH,
+      shift_y: shapeVarState.shiftY,
+      save_as_new: saveAsNew,
+      custom_name: saveAsNew && copyInput ? copyInput.value : '',
+    }, saveAsNew);
+  };
+
+  document.getElementById('shapeCopyBtn').onclick = () => applyAction(true);
+  document.getElementById('shapeOverwriteBtn').onclick = () => applyAction(false);
+  bindLazyPreviewOnToggle(panel, 'shape-variant', updateShapeVariantPreview);
+}
+
+async function updateShapeVariantPreview() {
+  const container = document.getElementById('shapeCompareContainer');
+  if (!container || !selectedTexture) return;
+  const activePath = selectedTexture.path;
+  const origUrl = getTextureUrl(activePath);
+
+  container.innerHTML = `
+    <div class="compare-box" style="margin-top:0;">
+      <div class="compare-col">
+        <span>Original</span>
+        <div id="shapeOrigSlot"></div>
+      </div>
+      <div class="compare-col">
+        <span>Shape #${shapeVarState.seed}</span>
+        <div id="shapePreviewSlot" style="color:var(--muted); padding: 40px 0;">Loading...</div>
+      </div>
+    </div>
+  `;
+
+  const res = await fetch('/api/preview-shape-variant', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: activePath,
+      seed: shapeVarState.seed,
+      intensity: shapeVarState.intensity / 100,
+      flip_h: shapeVarState.flipH,
+      shift_y: shapeVarState.shiftY,
+    }),
+  });
+  const data = await res.json();
+  if (!selectedTexture || selectedTexture.path !== activePath) return;
+
+  const origSlot = document.getElementById('shapeOrigSlot');
+  const slot = document.getElementById('shapePreviewSlot');
+  if (!origSlot || !slot) return;
+
+  if (data.error) {
+    slot.textContent = data.error;
+    return;
+  }
+
+  slot.style.padding = '0';
+  mountCompareImages(origSlot, slot, origUrl, data.preview_data_url, selectedTexture);
+}
+
+function bindTilingSmootherControls(panel) {
+  const modeEl = document.getElementById('tileSmoothMode');
+  const seedRow = document.getElementById('tileSmoothSeedRow');
+  const seedEl = document.getElementById('tileSmoothSeed');
+  const randSeedBtn = document.getElementById('tileSmoothRandomSeedBtn');
+  const widthEl = document.getElementById('tileSmoothWidth');
+  const strengthEl = document.getElementById('tileSmoothStrength');
+  if (!modeEl || !widthEl || !strengthEl) return;
+
+  const schedulePreview = () => {
+    if (tilingSmoothDebounceTimer) clearTimeout(tilingSmoothDebounceTimer);
+    tilingSmoothDebounceTimer = setTimeout(updateTilingSmootherPreview, 120);
+  };
+
+  const syncInputs = () => {
+    tilingSmoothState = {
+      mode: modeEl.value,
+      edgeWidth: parseInt(widthEl.value, 10) || 2,
+      strength: parseInt(strengthEl.value, 10) || 0,
+      seed: seedEl ? (parseInt(seedEl.value, 10) || 1) : 1,
+    };
+    if (seedRow) seedRow.style.display = tilingSmoothState.mode === 'dither_stitch' ? 'flex' : 'none';
+    document.getElementById('tileSmoothWidthVal').textContent = `${tilingSmoothState.edgeWidth}px`;
+    document.getElementById('tileSmoothStrengthVal').textContent = `${tilingSmoothState.strength}%`;
+    schedulePreview();
+  };
+
+  modeEl.onchange = syncInputs;
+  widthEl.oninput = syncInputs;
+  strengthEl.oninput = syncInputs;
+  if (seedEl) seedEl.oninput = syncInputs;
+  if (randSeedBtn && seedEl) {
+    randSeedBtn.onclick = () => {
+      tilingSmoothState.seed = Math.floor(Math.random() * 9999) + 1;
+      seedEl.value = `${tilingSmoothState.seed}`;
+      updateTilingSmootherPreview();
+    };
+  }
+
+  const applyAction = (saveAsNew) => {
+    const copyInput = document.getElementById('tileSmoothCopyNameInput');
+    return applyInspectorToolEdit('/api/smooth-tiling', {
+      path: selectedTexture.path,
+      mode: tilingSmoothState.mode,
+      edge_width: tilingSmoothState.edgeWidth,
+      strength: tilingSmoothState.strength / 100,
+      seed: tilingSmoothState.seed,
+      save_as_new: saveAsNew,
+      custom_name: saveAsNew && copyInput ? copyInput.value : '',
+    }, saveAsNew);
+  };
+
+  document.getElementById('tileSmoothCopyBtn').onclick = () => applyAction(true);
+  document.getElementById('tileSmoothOverwriteBtn').onclick = () => applyAction(false);
+  bindLazyPreviewOnToggle(panel, 'smooth-tiling', updateTilingSmootherPreview);
+}
+
+async function updateTilingSmootherPreview() {
+  const container = document.getElementById('tileSmoothCompareContainer');
+  if (!container || !selectedTexture) return;
+  const activePath = selectedTexture.path;
+  const origUrl = getTextureUrl(activePath);
+
+  container.innerHTML = `
+    <div class="compare-box" style="margin-top:0;">
+      <div class="compare-col">
+        <span>Original 3x3</span>
+        <div id="tileSmoothOrigSlot"></div>
+      </div>
+      <div class="compare-col">
+        <span>Smoothed 3x3</span>
+        <div id="tileSmoothPreviewSlot" style="color:var(--muted); padding: 40px 0;">Loading...</div>
+      </div>
+    </div>
+  `;
+
+  const res = await fetch('/api/preview-smooth-tiling', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: activePath,
+      mode: tilingSmoothState.mode,
+      edge_width: tilingSmoothState.edgeWidth,
+      strength: tilingSmoothState.strength / 100,
+      seed: tilingSmoothState.seed,
+    }),
+  });
+  const data = await res.json();
+  if (!selectedTexture || selectedTexture.path !== activePath) return;
+
+  const origSlot = document.getElementById('tileSmoothOrigSlot');
+  const slot = document.getElementById('tileSmoothPreviewSlot');
+  const summaryEl = document.getElementById('tileSmoothSummary');
+  if (!origSlot || !slot) return;
+
+  if (data.error) {
+    slot.textContent = data.error;
+    return;
+  }
+
+  if (summaryEl && data.before_colors !== undefined) {
+    summaryEl.textContent = `Palette preserved: ${data.before_colors} -> ${data.after_colors} colors (0 new)`;
+  }
+  slot.style.padding = '0';
+  mountTilingCompareImages(origSlot, slot, origUrl, data.preview_data_url, selectedTexture);
 }
 
 async function selectTexture(tex) {
@@ -3004,10 +3412,26 @@ async function applyColorTransfer(saveAsNew) {
   if (updated) selectTexture(updated);
 }
 
+function syncSearchClearButton() {
+  const input = document.getElementById('searchInput');
+  const clearBtn = document.getElementById('searchClearBtn');
+  if (!input || !clearBtn) return;
+  clearBtn.style.display = input.value.length > 0 ? 'inline-flex' : 'none';
+}
+
 // Topbar & banner event listeners
 document.getElementById('searchInput').addEventListener('input', () => {
+  syncSearchClearButton();
   saveState();
   rebuildGrid();
+});
+document.getElementById('searchClearBtn').addEventListener('click', () => {
+  const input = document.getElementById('searchInput');
+  input.value = '';
+  syncSearchClearButton();
+  saveState();
+  rebuildGrid();
+  input.focus();
 });
 document.getElementById('openFolderBtn').addEventListener('click', openFolderPicker);
 document.getElementById('resetFolderBtn').addEventListener('click', resetToDefaultFolder);
@@ -3021,4 +3445,43 @@ document.getElementById('cancelPickingBtn').addEventListener('click', () => setP
 document.getElementById('clearMultiBtn').addEventListener('click', clearMultiSelection);
 document.getElementById('exitMultiBtn').addEventListener('click', () => toggleMultiSelectMode(false));
 
+document.addEventListener('keydown', (event) => {
+  const editorModal = document.getElementById('pixelEditorModal');
+  if (editorModal && editorModal.classList.contains('open')) return;
+
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+    event.preventDefault();
+    const searchEl = document.getElementById('searchInput');
+    if (searchEl) {
+      searchEl.focus();
+      searchEl.select();
+    }
+    return;
+  }
+
+  if (event.key === 'Escape') {
+    const dropdown = document.getElementById('categoryDropdown');
+    if (dropdown && dropdown.classList.contains('open')) {
+      dropdown.classList.remove('open');
+      return;
+    }
+    if (isPickingDonor) {
+      setPickingDonor(false);
+      return;
+    }
+    if (multiSelectMode) {
+      if (multiSelectedPaths.size > 0) {
+        clearMultiSelection();
+      } else {
+        toggleMultiSelectMode(false);
+      }
+      return;
+    }
+    if (selectedTexture) {
+      deselectTexture();
+    }
+  }
+});
+
+syncSearchClearButton();
 loadTextures();

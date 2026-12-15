@@ -25,19 +25,23 @@ A lightweight web-based studio for browsing, inspecting, organizing, recoloring,
 
 ## Features
 
-- **Texture Grid & Filtering**: Search by one or more comma-separated terms (e.g. `grass, moss`), filter across multiple category subfolders with persistent `localStorage` state, adjust grid zoom, and toggle between prefix-grouped sections (`rock_`, `tree_`, `soil_`, etc.) or a flat alphabetical grid.
+- **Texture Grid & Filtering**: Search by one or more comma-separated terms (e.g. `grass, moss`) with a quick clear button (`Ctrl+F` / `Cmd+F` focuses search, `Escape` cancels picking/selection), filter across multiple category subfolders with persistent `localStorage` state, adjust grid zoom, and toggle between prefix-grouped sections (`rock_`, `tree_`, `soil_`, etc.) or a flat alphabetical grid.
 - **Default & Custom Folders**: Automatically loads the project's `textures/` folder on startup, with an **Open Folder** button in the top bar to pick another folder on your computer and a **Default Folder** button to switch back.
-- **Animated Texture Support**: Automatically detects vertical strip animations, plays previews in the grid and inspector, and supports custom frame sizes (`16px`, `32px`, etc.), FPS control, play/pause, and individual frame inspection.
+- **Collapsible Inspector & Consistent Iconography**: Clean accordion sidebar with Lucide icons, keeping **Preview & Tiling**, **Organize Files**, and **Detected Palette & Color Swap** ready on inspection.
+- **Animated Texture Support**: Automatically detects vertical strip animations, plays single-frame previews across the grid, inspector, 3x3 tiling, and comparison views (without stretching), and supports custom frame sizes (`16px`, `32px`, etc.), FPS control, play/pause, and individual frame inspection.
 - **3x3 Tiling & Palette Inspection**: Preview seamless tiling, inspect every visible color sorted by pixel frequency, and set the inspected texture as the active donor in one click (**Use as Donor**).
-- **Palette-Size-Matched Color Transfer**: Maps a donor texture's luminance-sorted colors onto a smoothly interpolated ramp matching the exact distinct color count of the base texture, preserving alpha transparency and shading structure with live side-by-side preview.
+- **Palette-Size-Matched Color Transfer**: Maps a donor texture's luminance-sorted colors onto a smoothly interpolated ramp matching the exact distinct color count of the base texture, preserving alpha transparency and shading structure with collapsible **Protect Base Colors** and **Exclude Donor Colors** filters and live side-by-side preview.
+- **Palette Reduction & Smoothing**: Simplify overly noisy textures either to a target color count (Median Cut quantization without dithering) or by merging similar nearby shades within a configurable tolerance while preserving alpha transparency.
+- **Subtle Variant Generator (Surface Textures)**: Generate subtle variations of full-block textures (soil, rock, grass) using seeded wrapped offsets, micro-grain neighbor swaps, and slight tonal micro-jitter.
+- **Shape Variant Generator (Cut-Out Textures)**: Generate controlled silhouette variations along opaque/transparent borders for vegetation, ferns, crystals, ores, and flowers, with optional horizontal flip and vertical nudge.
+- **Tiling Edge Smoother**: Smooth opposing border and corner seams strictly within the existing texture palette (zero new colors added) using either **Palette-Locked Harmonize** or **Pixel-Art Dither Stitch**, with configurable edge width, strength, seed, and live 3x3 tiling side-by-side comparison preview.
 - **Expanded Multi-Select Batch Workflows**:
   - Select/deselect entire prefix sections with a single click in the section header.
-  - **Batch Color Transfer**: Recolor all selected textures from one donor texture as prefixed copies (`arctic_moss0.png`), suffixed copies (`moss0_arctic.png`), or in-place overwrites.
+  - **Batch Color Transfer**: Recolor all selected textures from one donor texture as prefixed copies (`arctic_moss0.png`), suffixed copies (`moss0_arctic.png`), or in-place overwrites, with shared **Protect Base Colors** and **Exclude Donor Colors** filters.
   - **Batch Rename**: Add, remove, or replace prefixes, add or remove suffixes, or find-and-replace across selected filenames with a live before/after preview and collision detection.
-  - **Batch Move & Batch Delete**: Move selected textures to a category subfolder or delete them with confirmation prompts.
-- **Quick Single-Color Swap & Color Adjustments**: Click any swatch in the detected palette to swap all matching pixels, or adjust Hue, Saturation, Brightness, and Contrast with live side-by-side preview.
-- **Built-in Pixel Art Editor**: Click **Edit Pixels** in the inspector to open a grid-aligned canvas editor with Pencil (1–3px), Eraser, Eyedropper, Paint Bucket (with tolerance), Line, and Rectangle tools, 1px grid toggle, animation frame/strip selector, palette + recent swatches, Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), and Save Copy / Overwrite.
-- **Background Color Remover**: Pick a background color from the detected palette or directly from the texture preview, choose **Flood fill from edges** or **Global color match** with adjustable tolerance and live checkerboard preview, or run **Batch Remove Background** in Multi-Select mode.
+  - **Batch Move, Delete & Remove Background**: Move selected textures to a category subfolder, delete them with confirmation prompts, or strip backgrounds in batch.
+- **Quick Single-Color Swap & Color Adjustments**: Click any swatch in the detected palette to swap all matching pixels (supports auto-`#` hex input), or adjust Hue, Saturation, Brightness, and Contrast with live side-by-side preview.
+- **Built-in Pixel Art Editor & Background Color Remover**: Click **Edit Pixels** in the inspector to open an expanded grid-aligned canvas editor with Pencil (1–3px), Eraser, Eyedropper, Paint Bucket (with tolerance), Line, Rectangle, Rectangular Selection (`M`), Flip Horizontal / Vertical, Rotate 90°, **Wrap 50%** offset for inspecting and retouching tiling seams in the center, RGBA opacity/alpha slider + auto-`#` hex input, animation frame/strip selector, palette + recent swatches, Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), toggleable 1px pixel grid (off by default), and an integrated **Remove Background** panel (flood fill from edges or global color match with tolerance and live checkerboard preview).
 
 ## Project Structure
 
@@ -52,8 +56,9 @@ VoxelTextureTools/
 ├── static/
 │   ├── index.html          # Main HTML shell
 │   ├── styles.css          # Application styles
+│   ├── icons.js            # Shared Lucide SVG icon helper
 │   ├── app.js              # Frontend state, grid, inspector, and API calls
-│   ├── editor.js           # Built-in HTML5 Canvas pixel art editor modal
+│   ├── editor.js           # Built-in HTML5 Canvas pixel art editor & bg remover
 │   ├── logo.png            # Header logo
 │   └── favicon.png         # Browser tab icon
 └── textures/               # Default local PNG texture library (ignored by git)
