@@ -508,16 +508,34 @@ def compute_subtle_variant_image(
     shift_y: int = 0,
     micro_swap: float = 0.15,
     tone_jitter: float = 0.04,
-) -> Image.Image:
+    preserve_palette: bool = True,
+) -> tuple[Image.Image, int, int]:
     """
     Generate a subtle surface-texture variant using wrapped offsets, local micro-grain swaps,
-    and mild per-pixel luminance jitter while preserving alpha.
+    and mild tonal adjustments while preserving alpha. When preserve_palette is True,
+    tonal nudges step strictly along the texture's existing luminance-sorted palette.
+    Returns (result_image, before_color_count, after_color_count).
     """
     with Image.open(image_path) as img:
         rgba = img.convert("RGBA")
 
     arr = np.array(rgba, dtype=np.uint8)
     height, width = arr.shape[:2]
+    visible_full = arr[:, :, 3] > 0
+    if not visible_full.any():
+        return Image.fromarray(arr), 0, 0
+
+    unique_rgb = np.unique(arr[visible_full, :3], axis=0)
+    lum_full = _perceived_luminance(unique_rgb)
+    palette_order = np.lexsort(
+        (unique_rgb[:, 2], unique_rgb[:, 1], unique_rgb[:, 0], lum_full)
+    )
+    sorted_palette = unique_rgb[palette_order]
+    before_colors = int(len(sorted_palette))
+    color_to_idx = {
+        (int(c[0]), int(c[1]), int(c[2])): idx for idx, c in enumerate(sorted_palette)
+    }
+
     swap_strength = max(0.0, min(1.0, float(micro_swap)))
     jitter_strength = max(0.0, min(0.25, float(tone_jitter)))
     result_arr = arr.copy()
@@ -557,16 +575,31 @@ def compute_subtle_variant_image(
 
         if jitter_strength > 0:
             vis = frame[:, :, 3] > 0
-            factors = rng.uniform(
-                1.0 - jitter_strength, 1.0 + jitter_strength, size=(fh, fw, 1)
-            )
-            rgb_float = frame[:, :, :3].astype(np.float32) * factors
-            rgb_clamped = np.clip(np.round(rgb_float), 0, 255).astype(np.uint8)
-            frame[vis, :3] = rgb_clamped[vis]
+            if preserve_palette:
+                if before_colors > 1:
+                    nudge_prob = min(0.65, jitter_strength * 2.2)
+                    probs = rng.random(size=(fh, fw))
+                    dirs = rng.choice(np.array([-1, 1], dtype=np.int32), size=(fh, fw))
+                    ys_vis, xs_vis = np.where(vis & (probs < nudge_prob))
+                    for py, px in zip(ys_vis, xs_vis):
+                        key = (int(frame[py, px, 0]), int(frame[py, px, 1]), int(frame[py, px, 2]))
+                        p_idx = color_to_idx.get(key)
+                        if p_idx is None:
+                            continue
+                        new_idx = max(0, min(before_colors - 1, p_idx + int(dirs[py, px])))
+                        frame[py, px, :3] = sorted_palette[new_idx]
+            else:
+                factors = rng.uniform(
+                    1.0 - jitter_strength, 1.0 + jitter_strength, size=(fh, fw, 1)
+                )
+                rgb_float = frame[:, :, :3].astype(np.float32) * factors
+                rgb_clamped = np.clip(np.round(rgb_float), 0, 255).astype(np.uint8)
+                frame[vis, :3] = rgb_clamped[vis]
 
         result_arr[y0:y1, :, :] = frame
 
-    return Image.fromarray(result_arr)
+    after_colors = int(len(np.unique(result_arr[visible_full, :3], axis=0)))
+    return Image.fromarray(result_arr), before_colors, after_colors
 
 
 def compute_shape_variant_image(

@@ -1285,7 +1285,8 @@
       alert('Failed to load texture pixels for editing.');
     };
     const encodedPath = tex.path.split('/').map((s) => encodeURIComponent(s)).join('/');
-    img.src = `/textures/${encodedPath}?editor_ts=${Date.now()}`;
+    const wsParam = window.getWorkspaceId ? `&ws=${encodeURIComponent(window.getWorkspaceId())}` : '';
+    img.src = `/textures/${encodedPath}?editor_ts=${Date.now()}${wsParam}`;
   }
 
   function close() {

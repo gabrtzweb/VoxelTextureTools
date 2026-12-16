@@ -1,4 +1,42 @@
 const STORAGE_KEY = 'voxeltools_state_v1';
+const WS_ID_KEY = 'voxeltools_ws_id';
+const WS_FOLDER_KEY = 'voxeltools_ws_folder';
+
+function initTabWorkspace() {
+  let wsId = '';
+  try {
+    wsId = sessionStorage.getItem(WS_ID_KEY) || '';
+    if (!wsId || !/^[A-Za-z0-9_-]{1,64}$/.test(wsId)) {
+      wsId = `ws_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      sessionStorage.setItem(WS_ID_KEY, wsId);
+    }
+  } catch {
+    wsId = `ws_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+  return wsId;
+}
+
+const tabWorkspaceId = initTabWorkspace();
+window.getWorkspaceId = () => tabWorkspaceId;
+
+(() => {
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = (input, init = {}) => {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (url.startsWith('/api/')) {
+      const nextInit = { ...init };
+      if (nextInit.headers instanceof Headers) {
+        const hdrs = new Headers(nextInit.headers);
+        hdrs.set('X-Workspace-Id', tabWorkspaceId);
+        nextInit.headers = hdrs;
+      } else {
+        nextInit.headers = { ...(nextInit.headers || {}), 'X-Workspace-Id': tabWorkspaceId };
+      }
+      return originalFetch(input, nextInit);
+    }
+    return originalFetch(input, init);
+  };
+})();
 
 let allTextures = [];
 let allCategories = [];
@@ -33,7 +71,7 @@ let adjDebounceTimer = null;
 let reduceState = { mode: 'target_count', targetColors: 8, mergeThreshold: 18 };
 let reduceDebounceTimer = null;
 
-let subtleVarState = { seed: 1, shiftX: 0, shiftY: 0, microSwap: 15, toneJitter: 4 };
+let subtleVarState = { seed: 1, shiftX: 0, shiftY: 0, microSwap: 15, toneJitter: 4, preservePalette: true };
 let subtleVarDebounceTimer = null;
 
 let shapeVarState = { seed: 1, intensity: 35, flipH: false, shiftY: 0 };
@@ -353,7 +391,9 @@ function getTextureUrl(path) {
     .split('/')
     .map((segment) => encodeURIComponent(segment))
     .join('/');
-  return version ? `/textures/${encodedPath}?v=${version}` : `/textures/${encodedPath}`;
+  const params = [`ws=${encodeURIComponent(tabWorkspaceId)}`];
+  if (version) params.push(`v=${version}`);
+  return `/textures/${encodedPath}?${params.join('&')}`;
 }
 
 function invalidateTextureCache(path, bumpVersion = false) {
@@ -369,7 +409,7 @@ function resetEditToolsState() {
   swapTargetColor = '#ffffff';
   adjState = { hue: 0, saturation: 100, brightness: 100, contrast: 100 };
   reduceState = { mode: 'target_count', targetColors: 8, mergeThreshold: 18 };
-  subtleVarState = { seed: 1, shiftX: 0, shiftY: 0, microSwap: 15, toneJitter: 4 };
+  subtleVarState = { seed: 1, shiftX: 0, shiftY: 0, microSwap: 15, toneJitter: 4, preservePalette: true };
   shapeVarState = { seed: 1, intensity: 35, flipH: false, shiftY: 0 };
   tilingSmoothState = { mode: 'palette_locked', edgeWidth: 2, strength: 50, seed: 1 };
   protectedTransferColors.clear();
@@ -1170,6 +1210,12 @@ function updateFolderControls() {
   if (resetBtn) {
     resetBtn.style.display = isDefaultFolder ? 'none' : '';
   }
+  if (!isDefaultFolder && currentFolder) {
+    const folderName = currentFolder.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || currentFolder;
+    document.title = `${folderName} — VoxelTextureTools`;
+  } else {
+    document.title = 'VoxelTextureTools — Texture Studio';
+  }
 }
 
 async function switchFolderResetState() {
@@ -1198,6 +1244,15 @@ async function openFolderPicker() {
     return;
   }
   if (data.cancelled) return;
+  try {
+    if (data.is_default_folder || !data.current_folder) {
+      sessionStorage.removeItem(WS_FOLDER_KEY);
+    } else {
+      sessionStorage.setItem(WS_FOLDER_KEY, data.current_folder);
+    }
+  } catch {
+    // Ignore sessionStorage restrictions
+  }
   await switchFolderResetState();
 }
 
@@ -1207,6 +1262,11 @@ async function resetToDefaultFolder() {
   if (data.error) {
     alert(data.error);
     return;
+  }
+  try {
+    sessionStorage.removeItem(WS_FOLDER_KEY);
+  } catch {
+    // Ignore sessionStorage restrictions
   }
   await switchFolderResetState();
 }
@@ -2171,6 +2231,11 @@ async function renderInspector() {
       <input type="range" id="subtleToneJitter" min="0" max="15" step="1" value="${subtleVarState.toneJitter}">
       <span class="slider-value" id="subtleToneJitterVal">${subtleVarState.toneJitter}%</span>
     </div>
+    <label class="inline-row" style="font-size:12px; color:#d4d4d8; cursor:pointer;">
+      <input type="checkbox" id="subtlePreservePalette" ${subtleVarState.preservePalette ? 'checked' : ''} style="accent-color:var(--accent);">
+      <span>Keep Existing Palette (No New Colors)</span>
+    </label>
+    <div class="helper-note" id="subtleCountSummary" style="color:#d4d4d8;"></div>
     <div id="subtleCompareContainer"></div>
     <div class="form-group" style="margin-bottom:0;">
       <label for="subtleCopyNameInput">Copy file name</label>
@@ -2815,6 +2880,7 @@ function bindSubtleVariantControls(panel) {
   const shiftYEl = document.getElementById('subtleShiftY');
   const grainEl = document.getElementById('subtleMicroSwap');
   const jitterEl = document.getElementById('subtleToneJitter');
+  const preserveEl = document.getElementById('subtlePreservePalette');
   if (!seedEl || !shiftXEl || !shiftYEl || !grainEl || !jitterEl) return;
 
   const schedulePreview = () => {
@@ -2829,6 +2895,7 @@ function bindSubtleVariantControls(panel) {
       shiftY: parseInt(shiftYEl.value, 10) || 0,
       microSwap: parseInt(grainEl.value, 10) || 0,
       toneJitter: parseInt(jitterEl.value, 10) || 0,
+      preservePalette: preserveEl ? Boolean(preserveEl.checked) : true,
     };
     document.getElementById('subtleShiftXVal').textContent = `${subtleVarState.shiftX}px`;
     document.getElementById('subtleShiftYVal').textContent = `${subtleVarState.shiftY}px`;
@@ -2840,6 +2907,7 @@ function bindSubtleVariantControls(panel) {
   [seedEl, shiftXEl, shiftYEl, grainEl, jitterEl].forEach((el) => {
     el.oninput = syncInputs;
   });
+  if (preserveEl) preserveEl.onchange = syncInputs;
 
   document.getElementById('subtleRandomSeedBtn').onclick = () => {
     subtleVarState.seed = Math.floor(Math.random() * 9999) + 1;
@@ -2856,6 +2924,7 @@ function bindSubtleVariantControls(panel) {
       shift_y: subtleVarState.shiftY,
       micro_swap: subtleVarState.microSwap / 100,
       tone_jitter: subtleVarState.toneJitter / 100,
+      preserve_palette: subtleVarState.preservePalette,
       save_as_new: saveAsNew,
       custom_name: saveAsNew && copyInput ? copyInput.value : '',
     }, saveAsNew);
@@ -2895,6 +2964,7 @@ async function updateSubtleVariantPreview() {
       shift_y: subtleVarState.shiftY,
       micro_swap: subtleVarState.microSwap / 100,
       tone_jitter: subtleVarState.toneJitter / 100,
+      preserve_palette: subtleVarState.preservePalette,
     }),
   });
   const data = await res.json();
@@ -2902,6 +2972,7 @@ async function updateSubtleVariantPreview() {
 
   const origSlot = document.getElementById('subtleOrigSlot');
   const slot = document.getElementById('subtlePreviewSlot');
+  const summaryEl = document.getElementById('subtleCountSummary');
   if (!origSlot || !slot) return;
 
   if (data.error) {
@@ -2909,6 +2980,9 @@ async function updateSubtleVariantPreview() {
     return;
   }
 
+  if (summaryEl && data.before_colors !== undefined) {
+    summaryEl.textContent = `Palette: ${data.before_colors} -> ${data.after_colors} colors${subtleVarState.preservePalette ? ' (0 new)' : ''}`;
+  }
   slot.style.padding = '0';
   mountCompareImages(origSlot, slot, origUrl, data.preview_data_url, selectedTexture);
 }
@@ -3483,5 +3557,34 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
-syncSearchClearButton();
-loadTextures();
+async function initStudio() {
+  syncSearchClearButton();
+  let savedFolder = '';
+  try {
+    savedFolder = sessionStorage.getItem(WS_FOLDER_KEY) || '';
+  } catch {
+    savedFolder = '';
+  }
+  if (savedFolder) {
+    try {
+      const res = await fetch('/api/open-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: savedFolder }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error || data.is_default_folder) {
+        sessionStorage.removeItem(WS_FOLDER_KEY);
+      }
+    } catch {
+      try {
+        sessionStorage.removeItem(WS_FOLDER_KEY);
+      } catch {
+        // Ignore sessionStorage restrictions
+      }
+    }
+  }
+  await loadTextures();
+}
+
+initStudio();

@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,46 @@ app = Flask(__name__, static_folder="static", static_url_path="/static")
 # Defaults to the project's local textures/ folder; can be switched at runtime via Open Folder.
 DEFAULT_TEXTURES_DIR = (Path(__file__).parent / "textures").resolve()
 TEXTURES_DIR = DEFAULT_TEXTURES_DIR
+WORKSPACE_DIRS: dict[str, Path] = {}
 DEFAULT_TEXTURES_DIR.mkdir(exist_ok=True)
+_WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def get_workspace_id() -> str:
+    """Return the sanitized per-tab workspace ID from header or query param, if valid."""
+    raw = (
+        request.headers.get("X-Workspace-Id")
+        or request.args.get("ws")
+        or ""
+    ).strip()
+    if raw and _WORKSPACE_ID_RE.match(raw):
+        return raw
+    return ""
+
+
+def get_active_textures_dir() -> Path:
+    """Return the textures directory for the current browser tab workspace."""
+    ws_id = get_workspace_id()
+    if ws_id and ws_id in WORKSPACE_DIRS:
+        candidate = WORKSPACE_DIRS[ws_id]
+        if candidate.is_dir():
+            return candidate
+        WORKSPACE_DIRS.pop(ws_id, None)
+    return TEXTURES_DIR
+
+
+def set_active_textures_dir(target_dir: Path) -> None:
+    """Bind the current browser tab workspace (or default fallback) to target_dir."""
+    global TEXTURES_DIR
+    resolved = target_dir.resolve()
+    ws_id = get_workspace_id()
+    if ws_id:
+        if resolved == DEFAULT_TEXTURES_DIR.resolve():
+            WORKSPACE_DIRS.pop(ws_id, None)
+        else:
+            WORKSPACE_DIRS[ws_id] = resolved
+    else:
+        TEXTURES_DIR = resolved
 
 
 def sanitize_png_name(raw_name: str, fallback: str) -> str:
@@ -42,14 +82,15 @@ def sanitize_png_name(raw_name: str, fallback: str) -> str:
 
 
 def resolve_category_dir(category: str) -> Path:
-    """Resolve a category string into a safe directory under TEXTURES_DIR."""
+    """Resolve a category string into a safe directory under the active workspace."""
+    active_dir = get_active_textures_dir()
     clean_cat = (category or "").strip().replace("\\", "/").strip("/")
     if not clean_cat or clean_cat.lower() == "root":
-        target = TEXTURES_DIR
+        target = active_dir
     else:
-        target = TEXTURES_DIR / clean_cat
+        target = active_dir / clean_cat
 
-    resolved_root = TEXTURES_DIR.resolve()
+    resolved_root = active_dir.resolve()
     resolved_target = target.resolve()
     if resolved_target != resolved_root and resolved_root not in resolved_target.parents:
         raise ValueError("Invalid category path")
@@ -58,13 +99,14 @@ def resolve_category_dir(category: str) -> Path:
 
 
 def resolve_texture_path(rel_path: str) -> Path:
-    """Resolve a relative texture path safely inside TEXTURES_DIR."""
+    """Resolve a relative texture path safely inside the active workspace."""
+    active_dir = get_active_textures_dir()
     clean_rel = (rel_path or "").strip().replace("\\", "/").lstrip("/")
     if not clean_rel:
         raise ValueError("Texture path is required")
 
-    resolved_root = TEXTURES_DIR.resolve()
-    resolved_target = (TEXTURES_DIR / clean_rel).resolve()
+    resolved_root = active_dir.resolve()
+    resolved_target = (active_dir / clean_rel).resolve()
     if resolved_root not in resolved_target.parents:
         raise ValueError("Invalid texture path")
 
@@ -79,18 +121,18 @@ def save_edited_image(
     default_suffix: str,
 ) -> str:
     """Save a modified texture either as a new copy or overwriting the original."""
+    resolved_root = get_active_textures_dir().resolve()
     if save_as_new:
         default_copy_name = f"{base_full.stem}_{default_suffix}.png"
         final_name = sanitize_png_name(custom_name, default_copy_name)
         out_full = (base_full.parent / final_name).resolve()
-        resolved_root = TEXTURES_DIR.resolve()
         if resolved_root not in out_full.parents:
             raise ValueError("Invalid output path")
     else:
         out_full = base_full
 
     img.save(out_full)
-    return str(out_full.relative_to(TEXTURES_DIR.resolve())).replace("\\", "/")
+    return str(out_full.relative_to(resolved_root)).replace("\\", "/")
 
 
 def parse_adjustment_params(data: dict) -> tuple[float, float, float, float]:
@@ -117,18 +159,19 @@ def index():
 
 @app.route("/textures/<path:filename>")
 def serve_texture(filename):
-    return send_from_directory(TEXTURES_DIR, filename)
+    return send_from_directory(get_active_textures_dir(), filename)
 
 
 @app.route("/api/textures", methods=["GET"])
 def list_textures():
     """List all PNG textures and their relative category folders."""
+    active_dir = get_active_textures_dir()
     items = []
     categories = set()
-    TEXTURES_DIR.mkdir(exist_ok=True)
+    active_dir.mkdir(exist_ok=True)
 
-    for root, _, files in os.walk(TEXTURES_DIR):
-        rel_root = Path(root).relative_to(TEXTURES_DIR)
+    for root, _, files in os.walk(active_dir):
+        rel_root = Path(root).relative_to(active_dir)
         category = str(rel_root).replace("\\", "/") if str(rel_root) != "." else "root"
         categories.add(category)
 
@@ -158,20 +201,20 @@ def list_textures():
                     "frame_count": frame_count,
                 })
 
+    resolved_active = active_dir.resolve()
     return jsonify({
         "textures": items,
         "categories": sorted(categories),
-        "current_folder": str(TEXTURES_DIR.resolve()),
+        "current_folder": str(resolved_active),
         "default_folder": str(DEFAULT_TEXTURES_DIR),
-        "is_default_folder": TEXTURES_DIR.resolve() == DEFAULT_TEXTURES_DIR,
+        "is_default_folder": resolved_active == DEFAULT_TEXTURES_DIR.resolve(),
     })
 
 
 @app.route("/api/open-folder", methods=["POST"])
 def open_folder():
-    """Switch active textures directory via direct path or OS folder picker."""
-    global TEXTURES_DIR
-
+    """Switch active textures directory for this workspace via direct path or OS folder picker."""
+    active_dir = get_active_textures_dir()
     data = request.get_json(silent=True) or {}
     requested_path = (data.get("path") or "").strip()
 
@@ -179,11 +222,11 @@ def open_folder():
         chosen_dir = Path(requested_path).expanduser().resolve()
         if not chosen_dir.is_dir():
             return jsonify({"error": "Selected path is not a valid directory"}), 400
-        TEXTURES_DIR = chosen_dir
+        set_active_textures_dir(chosen_dir)
         return jsonify({
             "success": True,
-            "current_folder": str(TEXTURES_DIR),
-            "is_default_folder": TEXTURES_DIR == DEFAULT_TEXTURES_DIR,
+            "current_folder": str(chosen_dir),
+            "is_default_folder": chosen_dir == DEFAULT_TEXTURES_DIR.resolve(),
         })
 
     picker_script = (
@@ -198,7 +241,7 @@ def open_folder():
     )
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", picker_script, str(TEXTURES_DIR.resolve())],
+            [sys.executable, "-c", picker_script, str(active_dir.resolve())],
             capture_output=True,
             text=True,
             timeout=120,
@@ -212,33 +255,34 @@ def open_folder():
 
     selected = proc.stdout.strip()
     if not selected:
+        resolved_active = active_dir.resolve()
         return jsonify({
             "cancelled": True,
-            "current_folder": str(TEXTURES_DIR.resolve()),
-            "is_default_folder": TEXTURES_DIR.resolve() == DEFAULT_TEXTURES_DIR,
+            "current_folder": str(resolved_active),
+            "is_default_folder": resolved_active == DEFAULT_TEXTURES_DIR.resolve(),
         })
 
     chosen_dir = Path(selected).resolve()
     if not chosen_dir.is_dir():
         return jsonify({"error": "Selected path is not a valid directory"}), 400
 
-    TEXTURES_DIR = chosen_dir
+    set_active_textures_dir(chosen_dir)
     return jsonify({
         "success": True,
-        "current_folder": str(TEXTURES_DIR),
-        "is_default_folder": TEXTURES_DIR == DEFAULT_TEXTURES_DIR,
+        "current_folder": str(chosen_dir),
+        "is_default_folder": chosen_dir == DEFAULT_TEXTURES_DIR.resolve(),
     })
 
 
 @app.route("/api/reset-folder", methods=["POST"])
 def reset_folder():
-    """Return active textures directory back to the default textures/ folder."""
-    global TEXTURES_DIR
+    """Return active workspace textures directory back to the default textures/ folder."""
     DEFAULT_TEXTURES_DIR.mkdir(exist_ok=True)
-    TEXTURES_DIR = DEFAULT_TEXTURES_DIR
+    set_active_textures_dir(DEFAULT_TEXTURES_DIR)
+    resolved_default = DEFAULT_TEXTURES_DIR.resolve()
     return jsonify({
         "success": True,
-        "current_folder": str(TEXTURES_DIR),
+        "current_folder": str(resolved_default),
         "is_default_folder": True,
     })
 
@@ -287,7 +331,7 @@ def organize_texture():
         return jsonify({"error": "A file with that name already exists in this category"}), 400
 
     shutil.move(str(old_full), str(new_full))
-    new_rel = str(new_full.relative_to(TEXTURES_DIR.resolve())).replace("\\", "/")
+    new_rel = str(new_full.relative_to(get_active_textures_dir().resolve())).replace("\\", "/")
 
     return jsonify({"success": True, "new_path": new_rel})
 
@@ -308,7 +352,7 @@ def batch_organize():
         return jsonify({"error": str(exc)}), 400
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    resolved_root = TEXTURES_DIR.resolve()
+    resolved_root = get_active_textures_dir().resolve()
 
     moved = []
     errors = []
@@ -406,7 +450,7 @@ def batch_rename():
     if not isinstance(renames, list) or len(renames) == 0:
         return jsonify({"error": "No rename items provided"}), 400
 
-    resolved_root = TEXTURES_DIR.resolve()
+    resolved_root = get_active_textures_dir().resolve()
     entries = []
     seen_sources = set()
 
@@ -529,7 +573,7 @@ def batch_transfer_colors():
     elif output_mode == "suffix" and not affix:
         affix = f"_{palette_full.stem}"
 
-    resolved_root = TEXTURES_DIR.resolve()
+    resolved_root = get_active_textures_dir().resolve()
     processed = []
     errors = []
 
@@ -919,7 +963,7 @@ def batch_remove_bg():
         return jsonify({"error": str(exc)}), 400
 
     auto_detect = bg_color.lower() == "auto"
-    resolved_root = TEXTURES_DIR.resolve()
+    resolved_root = get_active_textures_dir().resolve()
     processed = []
     errors = []
 
@@ -1057,16 +1101,17 @@ def reduce_palette():
     })
 
 
-def _parse_subtle_variant_params(data: dict) -> tuple[int, int, int, float, float]:
+def _parse_subtle_variant_params(data: dict) -> tuple[int, int, int, float, float, bool]:
     try:
         seed = int(data.get("seed", 1))
         shift_x = max(-16, min(16, int(data.get("shift_x", 0))))
         shift_y = max(-16, min(16, int(data.get("shift_y", 0))))
         micro_swap = max(0.0, min(1.0, float(data.get("micro_swap", 0.15))))
         tone_jitter = max(0.0, min(0.25, float(data.get("tone_jitter", 0.04))))
+        preserve_palette = bool(data.get("preserve_palette", True))
     except (TypeError, ValueError) as exc:
         raise ValueError("Invalid subtle variant parameters") from exc
-    return seed, shift_x, shift_y, micro_swap, tone_jitter
+    return seed, shift_x, shift_y, micro_swap, tone_jitter, preserve_palette
 
 
 @app.route("/api/preview-subtle-variant", methods=["POST"])
@@ -1077,22 +1122,29 @@ def preview_subtle_variant():
 
     try:
         full_path = resolve_texture_path(rel_path)
-        seed, shift_x, shift_y, micro_swap, tone_jitter = _parse_subtle_variant_params(data)
+        seed, shift_x, shift_y, micro_swap, tone_jitter, preserve_palette = (
+            _parse_subtle_variant_params(data)
+        )
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
     if not full_path.is_file():
         return jsonify({"error": "Texture not found"}), 404
 
-    result_img = compute_subtle_variant_image(
+    result_img, before_colors, after_colors = compute_subtle_variant_image(
         full_path,
         seed=seed,
         shift_x=shift_x,
         shift_y=shift_y,
         micro_swap=micro_swap,
         tone_jitter=tone_jitter,
+        preserve_palette=preserve_palette,
     )
-    return jsonify({"preview_data_url": image_to_data_url(result_img)})
+    return jsonify({
+        "preview_data_url": image_to_data_url(result_img),
+        "before_colors": before_colors,
+        "after_colors": after_colors,
+    })
 
 
 @app.route("/api/subtle-variant", methods=["POST"])
@@ -1105,20 +1157,23 @@ def subtle_variant():
 
     try:
         full_path = resolve_texture_path(rel_path)
-        seed, shift_x, shift_y, micro_swap, tone_jitter = _parse_subtle_variant_params(data)
+        seed, shift_x, shift_y, micro_swap, tone_jitter, preserve_palette = (
+            _parse_subtle_variant_params(data)
+        )
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
     if not full_path.is_file():
         return jsonify({"error": "Texture not found"}), 404
 
-    result_img = compute_subtle_variant_image(
+    result_img, before_colors, after_colors = compute_subtle_variant_image(
         full_path,
         seed=seed,
         shift_x=shift_x,
         shift_y=shift_y,
         micro_swap=micro_swap,
         tone_jitter=tone_jitter,
+        preserve_palette=preserve_palette,
     )
     try:
         out_rel = save_edited_image(
@@ -1127,7 +1182,12 @@ def subtle_variant():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    return jsonify({"success": True, "new_path": out_rel})
+    return jsonify({
+        "success": True,
+        "new_path": out_rel,
+        "before_colors": before_colors,
+        "after_colors": after_colors,
+    })
 
 
 def _parse_shape_variant_params(data: dict) -> tuple[int, float, bool, int]:
